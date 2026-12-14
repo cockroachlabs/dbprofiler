@@ -4197,11 +4197,9 @@ class TestKitEmission(unittest.TestCase):
         readme = self.build().files["README.md"]
         self.assertIn("TODO", readme)
 
-    def test_stubs_are_marked_todo(self):
-        kit = self.build()
-        for name in ("keys.py", "workload.py"):
-            with self.subTest(name=name):
-                self.assertIn("TODO", kit.files[name])
+    def test_the_workload_stub_is_marked_todo(self):
+        # keys.py is derived now; the workload without statements is a stub.
+        self.assertIn("TODO", self.build().files["workload.py"])
 
     def test_written_to_disk_under_the_output_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5315,9 +5313,17 @@ class TestUniqueColumnWarnings(unittest.TestCase):
     def readme(self, profile):
         return dbprofiler.build_kit(profile, scale=1, procs=8).files["README.md"]
 
-    def test_an_integer_primary_key_is_flagged(self):
+    def test_an_integer_primary_key_is_derived_not_flagged(self):
         readme = self.readme(schema_profile())
-        self.assertIn("orders.id", readme)
+        section = readme[readme.index("Unique columns"):] if "Unique columns" in readme else ""
+        self.assertNotIn("orders.id", section)
+
+    def test_a_key_keys_py_cannot_derive_is_flagged(self):
+        profile = schema_profile()
+        profile["indexes"].append(
+            kit_index("customer", "customer_created_uq", ["created_at"], is_unique=True))
+        readme = self.readme(profile)
+        self.assertIn("customer.created_at", readme)
         self.assertIn("duplicate key", readme.lower())
 
     def test_a_uuid_primary_key_is_not_flagged(self):
@@ -5330,7 +5336,9 @@ class TestUniqueColumnWarnings(unittest.TestCase):
         profile["indexes"].append(
             kit_index("customer", "customer_status_uq", ["status"], is_unique=True)
         )
-        self.assertIn("customer.status", self.readme(profile))
+        # A unique text column is a key keys.py derives, not a warning.
+        self.assertIn("key column(s)", self.readme(profile))
+        self.assertNotIn("`customer.status` is part of", self.readme(profile))
 
     def test_a_duplicate_key_failure_names_the_stub(self):
         raw = dbprofiler.CommandError(
@@ -6672,6 +6680,200 @@ class TestFanOutBounds(unittest.TestCase):
         table = dbprofiler._fan_out_table([rel], KIT_SCHEMA)
         self.assertIn("1.50", table)
         self.assertIn("3.00", table)
+
+
+
+# ---------------------------------------------------------------------------
+# Derived keys: primary keys, unique columns and foreign keys that agree.
+# ---------------------------------------------------------------------------
+
+
+def bank_profile():
+    """customers 1-* accounts, with an integer and a uuid key and a unique email."""
+    customers = kit_table("customers", [
+        kit_column("customer_id", "bigint", table="customers", is_nullable=False),
+        kit_column("email", "text", table="customers", ordinal=2, avg_width_bytes=24),
+    ], row_count_estimate=800)
+    accounts = kit_table("accounts", [
+        kit_column("account_id", "uuid", table="accounts", is_nullable=False),
+        kit_column("customer_id", "bigint", table="accounts", ordinal=2,
+                   most_common_values=["17", "4"], most_common_freqs=[0.25, 0.05]),
+    ], row_count_estimate=1600)
+    rel = kit_relationship("accounts", "customers", child_columns=("customer_id",),
+                           parent_columns=("customer_id",))
+    return kit_profile(
+        tables=[customers, accounts], relationships=[rel],
+        indexes=[
+            kit_index("customers", "customers_pkey", ["customer_id"], is_primary=True),
+            kit_index("customers", "customers_email_key", ["email"], is_unique=True),
+            kit_index("accounts", "accounts_pkey", ["account_id"], is_primary=True),
+        ],
+    )
+
+
+def plan_for(profile, scale=1, procs=8):
+    return dbprofiler.key_plan(
+        profile["tables"], profile["indexes"], profile["relationships"], scale, procs)
+
+
+def load_keys(text):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "keys.py"
+        path.write_text(text)
+        spec = importlib.util.spec_from_file_location("emitted_keys", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module.Keys
+
+
+def draw(keys_cls, args, rows, procs):
+    """Generate a column the way dbworkload does: one sub-seed per process."""
+    import random as _random
+    args = dict(args)
+    args.pop("path")
+    seeds_rng = _random.Random(args.pop("seed"))
+    seeds = [seeds_rng.random() for _ in range(procs)]
+    out = []
+    for s in seeds:
+        gen = keys_cls(seed=s, **args)
+        out.extend(next(gen) for _ in range(rows // procs))
+    return out
+
+
+class TestKeyPlan(unittest.TestCase):
+    def test_primary_unique_and_foreign_keys_are_planned(self):
+        plan, unsupported = plan_for(bank_profile())
+        self.assertEqual(plan[("customers", "customer_id")]["role"], "key")
+        self.assertEqual(plan[("customers", "email")]["role"], "key")
+        self.assertEqual(plan[("accounts", "account_id")]["kind"], "uuid")
+        ref = plan[("accounts", "customer_id")]
+        self.assertEqual(ref["role"], "ref")
+        self.assertEqual(ref["parent_table"], "customers")
+        self.assertEqual(ref["parent_rows"], 800)
+        self.assertEqual(unsupported, [])
+
+    def test_hot_parents_come_from_the_childs_most_common_values(self):
+        plan, _ = plan_for(bank_profile())
+        ref = plan[("accounts", "customer_id")]
+        self.assertAlmostEqual(ref["mcv_share"], 0.30)
+        self.assertAlmostEqual(ref["mcv_weights"][0] / ref["mcv_weights"][1], 5.0, places=3)
+
+    def test_a_unique_foreign_key_references_each_parent_once(self):
+        profile = bank_profile()
+        profile["indexes"].append(
+            kit_index("accounts", "accounts_customer_key", ["customer_id"], is_unique=True))
+        plan, _ = plan_for(profile)
+        self.assertEqual(plan[("accounts", "customer_id")]["role"], "ref_unique")
+
+    def test_partial_and_composite_keys_are_left_out_and_named(self):
+        profile = bank_profile()
+        profile["indexes"].append(kit_index(
+            "accounts", "accounts_live_key", ["customer_id"], is_unique=True, is_partial=True))
+        profile["relationships"].append(kit_relationship(
+            "accounts", "customers", child_columns=("customer_id", "account_id"),
+            parent_columns=("customer_id", "email")))
+        plan, unsupported = plan_for(profile)
+        self.assertEqual(plan[("accounts", "customer_id")]["role"], "ref")
+        self.assertTrue(any("composite" in u for u in unsupported), unsupported)
+
+    def test_rows_follow_the_scaled_counts(self):
+        plan, _ = plan_for(bank_profile(), scale=10, procs=8)
+        self.assertEqual(plan[("customers", "customer_id")]["rows"], 80)
+        self.assertEqual(plan[("accounts", "customer_id")]["parent_rows"], 80)
+
+
+class TestEmittedKeys(unittest.TestCase):
+    def setUp(self):
+        self.Keys = load_keys(dbprofiler.EMIT_KEYS)
+        self.plan, _ = plan_for(bank_profile())
+
+    def test_keys_are_unique_across_processes(self):
+        for column in (("customers", "customer_id"), ("customers", "email"),
+                       ("accounts", "account_id")):
+            with self.subTest(column=column):
+                args = self.plan[column]
+                values = draw(self.Keys, args, args["rows"], 8)
+                self.assertEqual(len(values), len(set(values)))
+
+    def test_every_reference_names_a_generated_parent(self):
+        parents = set(draw(self.Keys, self.plan[("customers", "customer_id")], 800, 8))
+        refs = draw(self.Keys, self.plan[("accounts", "customer_id")], 1600, 8)
+        self.assertTrue(set(refs) <= parents)
+
+    def test_the_hottest_parent_keeps_its_share(self):
+        refs = draw(self.Keys, self.plan[("accounts", "customer_id")], 1600, 8)
+        top = collections.Counter(refs).most_common(1)[0][1] / len(refs)
+        self.assertAlmostEqual(top, 0.25, delta=0.04)
+
+    def test_uuid_parents_and_children_agree(self):
+        profile = bank_profile()
+        profile["tables"].append(kit_table("cards", [
+            kit_column("card_id", "bigint", table="cards", is_nullable=False),
+            kit_column("account_id", "uuid", table="cards", ordinal=2),
+        ], row_count_estimate=400))
+        profile["indexes"].append(kit_index("cards", "cards_pkey", ["card_id"], is_primary=True))
+        profile["relationships"].append(kit_relationship(
+            "cards", "accounts", child_columns=("account_id",), parent_columns=("account_id",)))
+        plan, _ = plan_for(profile)
+        parents = set(draw(self.Keys, plan[("accounts", "account_id")], 1600, 8))
+        refs = draw(self.Keys, plan[("cards", "account_id")], 400, 8)
+        self.assertTrue(set(refs) <= parents)
+
+    def test_seeded_draws_are_reproducible(self):
+        args = self.plan[("accounts", "customer_id")]
+        self.assertEqual(draw(self.Keys, args, 64, 8), draw(self.Keys, args, 64, 8))
+
+
+class TestKeysInTheKit(unittest.TestCase):
+    def test_the_yaml_routes_planned_columns_to_keys_py(self):
+        kit = dbprofiler.build_kit(bank_profile())
+        yaml = kit.files[f"{KIT_SCHEMA}.yaml"]
+        self.assertEqual(yaml.count('path: "keys.py"'), 4)
+
+    def test_planned_unique_columns_no_longer_warn(self):
+        readme = dbprofiler.build_kit(bank_profile()).files[dbprofiler.KIT_README]
+        self.assertNotIn("will collide", readme)
+
+    def test_keys_py_is_no_longer_a_stub(self):
+        text = dbprofiler.build_kit(bank_profile()).files[dbprofiler.KIT_KEYS]
+        self.assertNotIn("NotImplementedError", text)
+        compile(text, "keys.py", "exec")
+
+    def test_an_untouched_old_stub_is_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "kit"
+            out.mkdir()
+            (out / "keys.py").write_text(
+                '"""THIS FILE IS A STUB."""\nclass Keys:\n    def __next__(self):\n'
+                '        raise NotImplementedError("keys.py is a stub; implement Keys.__next__")\n')
+            preserved = dbprofiler.write_kit(dbprofiler.build_kit(bank_profile()), out)
+            self.assertNotIn("keys.py", preserved)
+            self.assertNotIn("NotImplementedError", (out / "keys.py").read_text())
+
+
+
+class TestIdentityColumns(unittest.TestCase):
+    def profile(self, identity="by default"):
+        profile = bank_profile()
+        profile["tables"][0]["columns"][0]["identity"] = identity
+        return profile
+
+    def test_an_identity_key_starts_past_the_generated_keys(self):
+        # Inserts that omit the key rely on the identity; the loaded keys are
+        # 1..rows, so the sequence has to begin after them.
+        sql = dbprofiler.build_kit(self.profile(), scale=1, procs=8).files["schema.crdb.sql"]
+        self.assertIn("customer_id INT8 NOT NULL GENERATED BY DEFAULT AS IDENTITY (START WITH 801)",
+                      " ".join(sql.split()))
+
+    def test_always_is_loaded_as_by_default(self):
+        # The bulk load supplies explicit values, which ALWAYS would refuse.
+        sql = dbprofiler.build_kit(self.profile("always"), scale=1, procs=8).files["schema.crdb.sql"]
+        self.assertIn("GENERATED BY DEFAULT AS IDENTITY", sql)
+        self.assertNotIn("GENERATED ALWAYS", sql)
+
+    def test_scaling_moves_the_start(self):
+        sql = dbprofiler.build_kit(self.profile(), scale=10, procs=8).files["schema.crdb.sql"]
+        self.assertIn("(START WITH 81)", sql)
 
 
 if __name__ == "__main__":

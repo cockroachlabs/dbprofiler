@@ -9,8 +9,8 @@ Five steps. `dbprofiler` does steps 0 and 1; the rest is judgement work this ski
 carries, because per-column statistics cannot supply it.
 
     0. collect    dbprofiler postgres   -> a bundle (.zip)
-    1. generate   dbprofiler generate   -> a kit (keys.py a stub, workload.py drafted)
-    2. keys       fill keys.py          <- joins do not resolve until this is done
+    1. generate   dbprofiler generate   -> a kit (keys.py derived, workload.py drafted)
+    2. keys       check keys.py         <- only composite or unusual keys are left
     3. values     classify the MCVs     <- vocabulary stays, identifiers get synthesized
     4. workload   review workload.py    <- drafted from pg_stat_statements
     5. load, run  reproduce             -> a loaded database, then the workload against it
@@ -85,9 +85,11 @@ whatever was written in them, so only use it to start over deliberately.
 
 ## 2. Correlated keys — `keys.py`
 
-**Do this first. Nothing else matters until it is done.** Every column is generated
-independently, so a child's foreign key holds a value that almost certainly does not
-exist in its parent, and every join in the workload returns nothing.
+`generate` derives every single-column primary key, unique column and foreign key onto
+one of them, so most kits load as generated. Read the "Not derived here" list at the end
+of `keys.py`'s docstring: composite keys, keys of unsupported types, and references to a
+column that is not generated stay independent, and those are the ones to implement. The
+notes below are how; extend the generated class rather than replacing it.
 
 The foreign keys and the fan-out each must reproduce are in `keys.py`'s docstring.
 
@@ -168,9 +170,8 @@ Both refuse to run a stub workload, and both fail a run that completes no transa
 dbworkload logs a failing transaction and keeps going, so a run that "succeeded" with
 nothing in its report is a broken workload, not a quiet one.
 
-Expect the load to stop while `keys.py` is a stub — on a duplicate key for any unique
-column that is not a uuid, or on a foreign key violation. Both are the stub, not the data
-path, and both errors say so.
+A key `keys.py` lists as not derived can stop the load — on a duplicate key, or a
+foreign key violation. Both errors say so; implement that key and regenerate.
 
 The target comes from `DSN`, else `DBPROFILER_TARGET_URL`, else whatever `--target-url`
 recorded when the kit was generated — the mirror of `DBPROFILER_POSTGRES_URL` on the

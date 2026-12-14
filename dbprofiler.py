@@ -4113,7 +4113,104 @@ def _yaml_list(values) -> str:
     return "[" + ", ".join(_yaml_scalar(v) for v in values) + "]"
 
 
-def render_kit_yaml(schema: str, tables, order, scale: int, procs: int) -> str:
+def _key_kind(column: dict) -> str | None:
+    data_type = str(column.get("data_type", "")).strip().lower()
+    if data_type in _INTEGER_BITS or data_type in ("smallint", "integer", "bigint"):
+        return "int"
+    if data_type == "uuid":
+        return "uuid"
+    if data_type.startswith(_TEXT_TYPES):
+        return "text"
+    return None
+
+
+def key_plan(tables, indexes, relationships, scale: int, procs: int) -> tuple[dict, list]:
+    """Which columns keys.py generates, and how. Returns (plan, unsupported).
+
+    plan maps (table, column) to the custom-generator arguments for keys.py:
+    single-column primary keys and unique columns become keys, and single-column
+    foreign keys onto one of those become references. unsupported names, in
+    words, every key this leaves to independent generation -- composite keys,
+    unsupported types, references to a column that is not itself generated --
+    so the gap is stated rather than discovered as a failed load.
+    """
+    by_table = {t["name"]: t for t in tables}
+    rows = {name: scaled_row_count(t.get("row_count_estimate"), scale, procs)
+            for name, t in by_table.items()}
+
+    def column(table, name):
+        for candidate in (by_table.get(table) or {}).get("columns", ()):
+            if candidate["name"] == name:
+                return candidate
+        return None
+
+    def base(table, name, col, kind, role):
+        seed = _stable_seed(col)
+        args = {"path": KIT_KEYS, "seed": seed, "key_seed": seed, "role": role,
+                "table": table, "kind": kind, "rows": rows[table], "procs": procs}
+        if kind == "text":
+            declared, _ = _declared_size(str(col.get("data_type", "")).lower())
+            args["width"] = int(col.get("avg_width_bytes") or 0)
+            args["max_len"] = int(declared or 0)
+        return args
+
+    unique, unsupported = set(), []
+    for index in indexes:
+        if not (index.get("is_primary") or index.get("is_unique")) or index.get("table") not in rows:
+            continue
+        if index.get("is_partial") or index.get("has_expressions"):
+            continue  # schema.crdb.sql leaves these out, so they constrain nothing
+        names = [c["name"] for c in index.get("columns", ()) if c.get("is_key", True)]
+        if len(names) == 1 and names[0]:
+            unique.add((index["table"], names[0]))
+        elif index.get("is_primary"):
+            unsupported.append(
+                f"`{index['table']}` has a composite primary key ({', '.join(names)})")
+
+    plan: dict = {}
+    for table, name in sorted(unique):
+        col = column(table, name)
+        kind = _key_kind(col) if col else None
+        if kind is None:
+            if col:
+                unsupported.append(f"`{table}.{name}` is a unique key of type {col['data_type']}")
+            continue
+        plan[(table, name)] = base(table, name, col, kind, "key")
+
+    for rel in relationships:
+        child, parent = rel.get("child_table"), rel.get("parent_table")
+        child_cols, parent_cols = rel.get("child_columns") or (), rel.get("parent_columns") or ()
+        label = f"`{child}.{','.join(child_cols)}` -> `{parent}.{','.join(parent_cols)}`"
+        if len(child_cols) != 1:
+            unsupported.append(f"{label} is a composite foreign key")
+            continue
+        parent_key = plan.get((parent, parent_cols[0]))
+        col = column(child, child_cols[0])
+        if not parent_key or parent_key["role"] != "key" or col is None or child not in rows:
+            unsupported.append(f"{label} references a column keys.py does not generate")
+            continue
+        role = "ref_unique" if (child, child_cols[0]) in unique else "ref"
+        args = base(child, child_cols[0], col, parent_key["kind"], role)
+        args.pop("width", None)
+        args.pop("max_len", None)
+        args["parent_table"], args["parent_rows"] = parent, rows[parent]
+        for key in ("width", "max_len"):
+            if key in parent_key:
+                args[key] = parent_key[key]
+        null_fraction = float(col.get("null_fraction") or 0.0)
+        if null_fraction:
+            args["null_pct"] = round(null_fraction, 8)
+        freqs = [float(f) for f in (col.get("most_common_freqs") or ())][: rows[parent]]
+        if role == "ref" and freqs:
+            total = sum(freqs)
+            args["mcv_weights"] = [_readable_weight(f / total) for f in freqs]
+            non_null = 1.0 - null_fraction
+            args["mcv_share"] = round(min(1.0, total / non_null) if non_null > 0 else 1.0, 8)
+        plan[(child, child_cols[0])] = args
+    return plan, unsupported
+
+
+def render_kit_yaml(schema: str, tables, order, scale: int, procs: int, plan=None) -> str:
     """Render the dbworkload generation definition."""
     by_name = {t["name"]: t for t in tables}
     lines = [
@@ -4138,7 +4235,10 @@ def render_kit_yaml(schema: str, tables, order, scale: int, procs: int) -> str:
         lines.append(f"  - count: {count}")
         lines.append("    columns:")
         for column in sorted(table.get("columns", ()), key=lambda c: c.get("ordinal", 0)):
-            kind, args = column_generator(column)
+            if plan and (name, column["name"]) in plan:
+                kind, args = "custom", plan[(name, column["name"])]
+            else:
+                kind, args = column_generator(column)
             lines.append(f"        {column['name']}:")
             lines.append(f"          type: {kind}")
             lines.append("          args:")
@@ -4289,74 +4389,104 @@ class Distributions:
 
 
 EMIT_KEYS = '''\
-"""Custom generator for keys that have to agree across tables.
+\"\"\"Keys that have to agree across tables: primary keys, unique columns, and
+the foreign keys that point at them.
 
-    THIS FILE IS A STUB. TODO: implement, or delete it and remove the
-    `type: custom` entries that point here.
+Generated by dbprofiler; regenerate rather than edit. If you do edit it,
+generate keeps your version and says so.
 
-dbprofiler derives each column independently, because that is all per-column
-statistics support. Any column whose value must match a value in another table
--- a primary key a child references, a composite key whose parts are shared, an
-identifier embedded in a second column's text -- cannot come from that and is
-left to this file.
-
-The pattern that works
-----------------------
-dbworkload expands a yaml `seed` into one sub-seed per generation process, so
-two columns in two tables that share a seed and are generated with the same -x
-receive the same sub-seed in the same process. Make every value a pure function
-of (sub-seed, row ordinal). Then nothing has to be materialised and no column
-needs to know what another emitted, and each process's key space stays disjoint
-from the others' -- which is what keeps the primary keys unique once the
-per-process chunks are concatenated.
-
-The consequence is that -x is part of the data definition. Whatever value the
-yaml was generated with, use it for the whole file and keep PROCS equal to it.
-
-Wiring it up
+How it works
 ------------
-Reference this module from the yaml:
+dbworkload expands each yaml `seed` into one sub-seed per generation process,
+and hands each process an equal share of a table's rows. This class recovers
+which process it is from its sub-seed (key_seed and procs are the yaml seed and
+-x), so the row it is producing has a global ordinal. Every key is a pure
+function of (table, ordinal):
 
-    some_column:
-      type: custom
-      args:
-        path: "/absolute/path/to/keys.py"
-        kind: "<whatever this generator should emit>"
-        seed: <the same seed for every column in one key space>
+    int    ordinal + 1
+    uuid   a 128-bit hash of the table name and ordinal
+    text   the table name and ordinal, padded to the source's width
 
-dbworkload derives the class name from the file name. "keys.py" resolves to
-`Keys` under every version; a module name containing an underscore does not --
-older releases capitalize the whole name and newer ones capitalize each part,
-so such a module needs both spellings bound to the one class.
+so a parent's keys are unique without coordination, and a child can name any
+parent row by choosing a parent ordinal and applying the same function. A
+child chooses its parent from the most-common values of its own foreign-key
+column -- the hottest parents keep their share, mapped to the first parent
+ordinals -- and uniformly otherwise. A foreign key that is itself unique (one
+row per parent) takes parent ordinals in order instead.
+
+-x is part of the data definition: a different process count is different
+data, and the yaml, this file and the row counts all assume @@PROCS@@.
 
 Foreign keys in this bundle, with the fan-out each one has to reproduce:
 
 @@FAN_OUT@@
-"""
+
+Spreading children uniformly over every parent reproduces the per-parent-row
+figure; the most-common values add the hot parents on top.
+
+Not derived here -- generated independently, so check them before loading:
+
+@@KEYS_UNSUPPORTED@@
+\"\"\"
 
 from __future__ import annotations
 
+import hashlib
+import itertools
+import random
+import uuid
+
+
+def key_value(kind, table, ordinal, width=0, max_len=0):
+    if kind == "int":
+        return ordinal + 1
+    digest = hashlib.blake2b(("%s:%d" % (table, ordinal)).encode(), digest_size=16).digest()
+    if kind == "uuid":
+        return str(uuid.UUID(bytes=digest))
+    text = "%s-%d" % (table, ordinal)
+    if max_len and len(text) > max_len:
+        text = str(ordinal)
+    if len(text) + 1 < width:
+        text = (text + "-" + digest.hex() * 4)[:width]
+    return text[:max_len] if max_len else text
+
 
 class Keys:
-    """One instance per column per generation process."""
-
-    def __init__(self, kind: str, seed: float):
-        self.kind = kind
-        self.seed = seed
-        # TODO: derive this process's index from `seed` if the key space is
-        # global rather than per-process, and set up whatever the `kind`
-        # requires.
-        self.ordinal = 0
-
-    def __next__(self) -> str:
-        self.ordinal += 1
-        # TODO: return a value that is a pure function of (self.seed,
-        # self.ordinal), so a second table asking for the same kind with the
-        # same seed reproduces exactly this sequence.
-        raise NotImplementedError("keys.py is a stub; implement Keys.__next__")
+    def __init__(self, seed=0, role="key", table="", kind="int", rows=0, procs=1,
+                 key_seed=0, parent_table="", parent_rows=0, mcv_weights=(),
+                 mcv_share=0.0, null_pct=0.0, width=0, max_len=0):
+        sub_seeds = random.Random(key_seed)
+        seeds = [sub_seeds.random() for _ in range(procs)]
+        if seed not in seeds:
+            raise ValueError(
+                "keys.py was generated for -x %d; generate the data with that value" % procs)
+        self.ordinal = seeds.index(seed) * (rows // procs)
+        self.rng = random.Random(seed)
+        self.role, self.table, self.kind = role, table, kind
+        self.parent_table, self.parent_rows = parent_table, max(int(parent_rows), 1)
+        self.cum = list(itertools.accumulate(mcv_weights))
+        self.mcv_share = float(mcv_share)
+        self.null_pct = float(null_pct)
+        self.width, self.max_len = int(width), int(max_len)
 
     def __iter__(self):
         return self
+
+    def __next__(self):
+        ordinal = self.ordinal
+        self.ordinal += 1
+        if self.role == "key":
+            return key_value(self.kind, self.table, ordinal, self.width, self.max_len)
+        rng = self.rng
+        if self.null_pct and rng.random() < self.null_pct:
+            return ""
+        if self.role == "ref_unique":
+            parent = ordinal % self.parent_rows
+        elif self.cum and rng.random() < self.mcv_share:
+            parent = rng.choices(range(len(self.cum)), cum_weights=self.cum)[0]
+        else:
+            parent = rng.randrange(self.parent_rows)
+        return key_value(self.kind, self.parent_table, parent, self.width, self.max_len)
 '''
 
 
@@ -5108,7 +5238,8 @@ was read out of that bundle.
 | `@@SCHEMA_SQL@@` | CockroachDB schema, one section per table, with index recommendations |
 | `@@YAML@@` | the generation definition. Output, not source -- see `gen_yaml.py` |
 | `gen_yaml.py` | rebuilds the definition from the bundle |
-| `keys.py` | **stub.** Custom generators for keys that span tables |
+| `keys.py` | derived. Generators for keys that span tables |
+| `distributions.py` | draws columns from most-common values and histograms |
 | `workload.py` | @@WORKLOAD_STATUS@@ Workload, plus bootstrap and finalize |
 | `gen_import.py` | emits `IMPORT INTO`, in foreign-key order |
 | `reproduce.sh` | driver: schema, bootstrap, generate, load, finalize, validate, refresh, run |
@@ -5160,11 +5291,7 @@ The three things below cannot be derived from per-column statistics. They are
 emitted as stubs rather than guesses, because a plausible-looking wrong answer
 here is worse than an obvious gap.
 
-1. **TODO: keys that span tables** (`keys.py`). Every column is currently
-   generated independently, so a child's foreign key holds a value that is very
-   unlikely to exist in its parent. Any join in the workload returns nothing
-   until this is implemented. The foreign keys and the fan-out each one has to
-   reproduce are listed in `keys.py`.
+@@KEYS_TODO@@
 
 2. **TODO: which most-common values are a vocabulary** (`@@YAML@@`). Values are
    reproduced verbatim. That is right for a closed vocabulary -- statuses,
@@ -5397,7 +5524,8 @@ def index_recommendations(table: dict, indexes, relationships) -> list:
     return out
 
 
-def render_crdb_schema(schema, tables, indexes, relationships, sequences, order) -> str:
+def render_crdb_schema(schema, tables, indexes, relationships, sequences, order,
+                       identity_starts=None) -> str:
     """Render a CockroachDB schema grouped one section per table."""
     by_name = {t["name"]: t for t in tables}
     lines = [
@@ -5418,7 +5546,10 @@ def render_crdb_schema(schema, tables, indexes, relationships, sequences, order)
         "--     index: each such index is emitted commented out, by name",
         "--   * triggers, views, comments, partitioning",
         "--   * column DEFAULT expressions, omitted on purpose: a PostgreSQL default",
-        "--     often does not parse here, and the loaded data supplies every value",
+        "--     often does not parse here, and the loaded data supplies every value.",
+        "--     Identity columns are the exception: the source's inserts omit them, so",
+        "--     they are kept, BY DEFAULT so the load can supply values, and starting",
+        "--     past the keys the kit generates",
         "",
     ]
 
@@ -5455,6 +5586,9 @@ def render_crdb_schema(schema, tables, indexes, relationships, sequences, order)
         for column in sorted(table.get("columns", ()), key=lambda c: c.get("ordinal", 0)):
             spelling, known = _crdb_mapped(column["data_type"])
             null = "NULL" if column.get("is_nullable", True) else "NOT NULL"
+            if column.get("identity"):
+                start = (identity_starts or {}).get((table_name, column["name"]), 1)
+                null += f" GENERATED BY DEFAULT AS IDENTITY (START WITH {start})"
             note = ""
             if not known:
                 note = f"  -- review: no CockroachDB mapping for {column['data_type']!r}"
@@ -5614,7 +5748,7 @@ def _derived_summary(tables, order, scale: int, procs: int) -> str:
 UNIQUE_CAPABLE = frozenset({"uuid"})
 
 
-def _unique_column_warnings(tables, indexes) -> list:
+def _unique_column_warnings(tables, indexes, plan=None) -> list:
     """Unique columns that no built-in generator can actually keep unique.
 
     dbworkload has no sequence generator: `integer` draws from a range, so a
@@ -5635,7 +5769,7 @@ def _unique_column_warnings(tables, indexes) -> list:
         columns = {c["name"]: c for c in table.get("columns", ())}
         for name in keys:
             column = columns.get(name)
-            if column is None:
+            if column is None or (plan and (table["name"], name) in plan):
                 continue
             kind, _ = column_generator(column)
             if kind in UNIQUE_CAPABLE:
@@ -5672,9 +5806,28 @@ def _flagged_columns(tables) -> str:
     return "### Columns that need a second look\n\n" + "\n".join(flagged) + "\n"
 
 
-def _flagged_section(tables, indexes) -> str:
+def _keys_readme(plan: dict, unsupported: list) -> str:
+    """The README's keys item: what keys.py derived, and what it left out."""
+    keys = sum(1 for a in plan.values() if a["role"] == "key")
+    refs = len(plan) - keys
+    text = (
+        f"1. **Keys that span tables** (`keys.py`) -- derived: {keys} key column(s) "
+        f"and {refs} foreign key(s) generate from keys.py, so keys are unique and\n"
+        "   every reference names a generated parent, with the hottest parents\n"
+        "   keeping their share."
+    )
+    if unsupported:
+        text += (
+            " **TODO:** these are still generated independently and can fail the\n"
+            "   load or leave joins empty:\n\n"
+            + "\n".join(f"   - {u}" for u in unsupported)
+        )
+    return text
+
+
+def _flagged_section(tables, indexes, plan=None) -> str:
     parts = []
-    unique = _unique_column_warnings(tables, indexes)
+    unique = _unique_column_warnings(tables, indexes, plan)
     if unique:
         parts.append(
             "### Unique columns that will collide -- TODO\n\n"
@@ -6318,6 +6471,7 @@ def build_kit(
     yaml_name = KIT_YAML.format(schema=schema)
     draft = derive_workload(statements, schema, tables, indexes, relationships)
     workload_status, workload_todo = _workload_readme(draft, bool(statements))
+    plan, unsupported = key_plan(tables, indexes, relationships, scale, procs)
 
     common = {
         "SCHEMA": schema,
@@ -6331,10 +6485,17 @@ def build_kit(
     }
 
     entries = (
-        (yaml_name, render_kit_yaml(schema, tables, order, scale, procs)),
+        (yaml_name, render_kit_yaml(schema, tables, order, scale, procs, plan)),
         (
             KIT_SCHEMA_SQL,
-            render_crdb_schema(schema, tables, indexes, relationships, sequences, order),
+            render_crdb_schema(
+                schema, tables, indexes, relationships, sequences, order,
+                identity_starts={
+                    (t["name"], c["name"]): scaled_row_count(t.get("row_count_estimate"),
+                                                             scale, procs) + 1
+                    for t in tables for c in t.get("columns", ()) if c.get("identity")
+                },
+            ),
         ),
         (
             KIT_GEN_YAML,
@@ -6346,7 +6507,15 @@ def build_kit(
                 **common,
             ),
         ),
-        (KIT_KEYS, _fill(EMIT_KEYS, FAN_OUT=_fan_out_table(relationships, schema), **common)),
+        (
+            KIT_KEYS,
+            _fill(
+                EMIT_KEYS,
+                FAN_OUT=_fan_out_table(relationships, schema),
+                KEYS_UNSUPPORTED="\n".join(f"    {u}" for u in unsupported) or "    (none)",
+                **common,
+            ),
+        ),
         (KIT_DISTRIBUTIONS, EMIT_DISTRIBUTIONS),
         (KIT_WORKLOAD, render_workload(draft, common)),
         (
@@ -6386,7 +6555,8 @@ def build_kit(
             _fill(
                 EMIT_README,
                 DERIVED=_derived_summary(tables, order, scale, procs),
-                FLAGGED=_flagged_section(tables, indexes),
+                FLAGGED=_flagged_section(tables, indexes, plan),
+                KEYS_TODO=_keys_readme(plan, unsupported),
                 WORKLOAD_STATUS=workload_status,
                 WORKLOAD_TODO=workload_todo,
                 **common,
@@ -6423,6 +6593,10 @@ def _untouched_workload_stub(name: str, existing: str) -> bool:
     message saying it had been edited. A stub whose loop, BOOTSTRAP and
     FINALIZE are all still empty has nothing to lose.
     """
+    if name == KIT_KEYS:
+        # Earlier releases emitted keys.py as a stub that raised on first use.
+        # One whose __next__ still raises was never implemented.
+        return 'raise NotImplementedError("keys.py is a stub' in existing
     if name != KIT_WORKLOAD:
         return False
     flag = _WORKLOAD_STUB_FLAG.search(existing)
@@ -6522,7 +6696,7 @@ def run_generate(args) -> int:
         else:
             progress("workload.py is a generated draft; review it before running")
     if KIT_KEYS not in preserved:
-        progress("keys.py is a stub; see README.md")
+        progress("keys.py derives the keys it can; README.md lists any it could not")
 
     # stdout carries the output path and nothing else, as with a bundle.
     print(destination)
@@ -6983,8 +7157,9 @@ def _reproduce_run(kit: Path, manifest: dict, config: PostgresConfig, args) -> N
     missing = [n for n in kit_shape_names(workload) if n not in run_completed_names(output)]
     if missing:
         progress(
-            "warning: " + ", ".join(missing) + " never completed a transaction; every "
-            "attempt failed. reproduce.sh --start-at run shows the errors as they happen"
+            "warning: " + ", ".join(missing) + " never completed a transaction. Either "
+            "every attempt failed, or the shape is too rare to be picked in a run this "
+            "short; reproduce.sh --start-at run shows any errors as they happen"
         )
 
 
