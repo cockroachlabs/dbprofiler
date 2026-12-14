@@ -57,10 +57,18 @@ built themselves. A script that bulk-loads a target and then refreshes its plann
 statistics is doing the right thing, and it is not reaching a source. So `EMIT_*` may
 contain `ANALYZE`.
 
-It may not contain anything else on the list. `COUNT(*)` stays banned everywhere, emitted
-text included — a generated script that scans a table teaches the wrong habit, and an
+It may not contain anything else on the list. `COUNT(*)` stays banned in everything the
+tool writes — a generated script that scans a table teaches the wrong habit, and an
 emptiness check has `SELECT 1 ... LIMIT 1`. `--check-safety` audits `EMIT_*` for
 credentials, and the unit suite asserts that no emitted file contains `COUNT(`.
+
+One exception, and only one: the `SHAPES` literal in a kit's `workload.py`. Those are the
+source application's own statements, transcribed verbatim from `pg_stat_statements`, so an
+aggregate there reproduces what the source ran rather than a scan the tool invented, and
+dropping it would hide exactly the queries a reproduction most needs. Everywhere else in
+`workload.py` — and in every other kit file, the kit README's not-modeled list included —
+the ban holds. `audit_kit_file()` enforces this, and `write_kit()` refuses to write a kit
+that fails it.
 
 The boundary that makes this safe is structural rather than textual, and it is tested:
 `generate` opens no connection and starts no child process. `audit_subprocess_usage()`

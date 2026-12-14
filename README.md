@@ -195,6 +195,7 @@ kit/
 ├── <schema>.yaml      # dbworkload generation definition
 ├── gen_yaml.py        # rebuilds that definition from the bundle
 ├── keys.py            # stub: keys that must agree across tables
+├── distributions.py   # draws columns from most-common values and histograms
 ├── workload.py        # the workload, drafted from the bundle's statements
 ├── gen_import.py      # emits IMPORT INTO, in foreign-key order
 ├── reproduce.sh       # driver: schema, load, validate, refresh, run
@@ -212,9 +213,14 @@ Recommendations are structural: a foreign key with no index behind it, an index 
 prefix of another, a primary key that only increases (and will hotspot), a leading column
 with too few distinct values. A table with nothing worth saying gets no block.
 
-Column shape is derived from the statistics: type from the declared type, ranges from
-histogram bounds, value frequencies from the most-common lists, null fractions and widths
-as recorded, and row counts from the planner's estimates divided by `--scale`.
+Column shape is derived from the statistics: type from the declared type, value
+frequencies from the most-common lists, null fractions and widths as recorded, and row
+counts from the planner's estimates divided by `--scale`. A numeric, date or timestamp
+column with a histogram — or an enumerable text column with one — is drawn by the kit's
+`distributions.py`: a most-common value at its recorded share, otherwise a value from one of
+the equi-depth histogram buckets, chosen uniformly. That keeps skew, the long tail past the
+most-common list, and dense and sparse stretches of the range, which a single min/max window
+flattens. Columns without a histogram keep the plain generators.
 
 `--procs` is part of the data definition rather than a performance setting. dbworkload
 derives one sub-seed per generation process from it, so the same definition generated with
@@ -225,7 +231,9 @@ that say so rather than as plausible guesses. A third, the workload, it drafts:
 
 - **Keys that span tables.** Each column is generated independently, so a child's foreign
   key holds a value its parent does not have. Until `keys.py` is implemented, joins return
-  nothing. The foreign keys and their fan-out are listed there.
+  nothing. The foreign keys and their fan-out are listed there, as a range: child rows per
+  parent row, and at most child rows per referenced parent. The second divides by a sampled
+  distinct count, which undercounts a skewed key, so it errs high.
 - **Which most-common values are a vocabulary.** They are reproduced verbatim, which is
   right for statuses and types the schema's constraints are written against, and wrong for
   identifiers that should be synthesized at the same shape and cardinality.
@@ -234,9 +242,23 @@ that say so rather than as plausible guesses. A third, the workload, it drafts:
   column — `col = $1`, `col IN ($2, $3)`, a position in an INSERT's column list — becomes
   a transaction in `workload.py`, weighted by its call count. At run time each placeholder
   is bound to a value sampled from the rows already loaded, so reads find rows; an
-  INSERT's key columns get freshly minted values instead, so it does not collide. The
-  busiest 25 shapes are drafted. Everything else — utility statements, catalog queries,
-  CTEs, a placeholder inside a function call, anything with a `COUNT` — is listed in
+  INSERT's key columns get freshly minted values instead, so it does not collide, and its
+  other columns all come from one sampled row, so combinations a CHECK constraint ties
+  together stay together. A date or timestamp a statement writes — an INSERT's value, an
+  UPDATE's `SET` — runs with the current time, which is what the source almost always
+  wrote. An `ON CONFLICT` that names a partial index by its predicate is
+  listed rather than drafted: its literals were normalized away, and PostgreSQL cannot
+  match the index through placeholders. The
+  busiest 25 statements are drafted. Statements recorded under several queryids — one
+  bound to NULL on some calls and a value on others — are merged first. A normalized
+  literal beside a single column inside `coalesce`, `nullif`, `greatest` or `least`, like
+  `coalesce(sum(amount), $3)`, samples that column, while a `date_trunc` unit is reported,
+  not guessed; row-locking clauses (`FOR UPDATE OF a`) are kept and are not read as table
+  references; aggregates are transcribed as the source ran them. pg_stat_statements has no
+  transaction boundaries, so statements with identical call counts (1,000 or more) that
+  include a write or a locking read are drafted as one transaction, ordered locking reads,
+  reads, inserts, updates, deletes. Everything else — utility statements, catalog queries,
+  CTEs, a placeholder that cannot be tied to one column — is listed in
   `NOT_MODELED` with the reason, and in the kit README. A bundle without
   `pg_stat_statements` gets a stub, as before. Either way `workload.py` carries
   `WORKLOAD_IS_STUB`, and the run step refuses to start while it is `True`.
@@ -315,9 +337,10 @@ Deliberately out of scope for now, so that what is here can be reviewed as a who
 - **No other source types.** MySQL and Oracle would each be their own subcommand.
 - **`generate` does not load anything.** It writes a kit; running it is the operator's
   step, and the stubs it leaves have to be filled before a reproduction is meaningful.
-- **The drafted workload is a draft.** It runs each shape as its own transaction with
-  sampled values. Multi-statement transactions, think time, and statements it could not
-  bind are left to a person; `NOT_MODELED` lists the last.
+- **The drafted workload is a draft.** Transactions are inferred from identical call
+  counts, not recorded, and their statement order is a convention. A statement that runs
+  only on some of a transaction's paths has its own count and stays separate. Think time,
+  and statements it could not bind, are left to a person; `NOT_MODELED` lists the last.
 - **Tier 1 workload telemetry only** — table, index, and statement counters. Per-block
   I/O, replication, bgwriter and WAL, and function statistics are not collected.
 - **No redaction or masking.** Statistics are published as PostgreSQL computed them.

@@ -3999,13 +3999,14 @@ class TestKitTypeMapping(unittest.TestCase):
         _, args = self.generator("character varying(64)")
         self.assertLessEqual(args["max"], 64)
 
-    def test_histogram_bounds_become_a_timestamp_window(self):
+    def test_an_unparseable_histogram_falls_back_to_a_timestamp_window(self):
+        # infinity has no place on the epoch, so the histogram cannot drive the
+        # distribution; the observed window still bounds the plain generator.
         _, args = self.generator(
             "timestamp with time zone",
-            histogram_bounds=["2024-01-01 00:00:00+00", "2024-06-01 00:00:00+00"],
+            histogram_bounds=["2024-01-01 00:00:00+00", "infinity"],
         )
         self.assertTrue(args["start"].startswith("2024-01-01"))
-        self.assertTrue(args["end"].startswith("2024-06-01"))
 
     def test_most_common_values_force_a_choice(self):
         kind, args = self.generator(
@@ -4167,6 +4168,7 @@ class TestKitEmission(unittest.TestCase):
                 "kit.json",
                 "gen_yaml.py",
                 "keys.py",
+                "distributions.py",
                 "workload.py",
                 "gen_import.py",
                 "reproduce.sh",
@@ -5227,14 +5229,16 @@ class TestReproduceDrivesChildren(unittest.TestCase):
 
     def run_with_spy(self, tmp, steps, regenerate=False):
         calls = []
+        self.cwds = []
 
-        def spy(argv, config, what):
+        def spy(argv, config, what, cwd=None):
             script = ""
             if "-f" in argv:
                 path = Path(argv[argv.index("-f") + 1])
                 if path.is_file():
                     script = path.read_text()
             calls.append((what, list(argv), script))
+            self.cwds.append(cwd)
             return ""
 
         args = argparse.Namespace(
@@ -5264,6 +5268,8 @@ class TestReproduceDrivesChildren(unittest.TestCase):
             self.assertIn("csv", argv)
             self.assertIn("-x", argv)
             self.assertEqual(argv[argv.index("-x") + 1], "8")
+            # The yaml's `type: custom` paths resolve against the kit directory.
+            self.assertEqual(self.cwds[0], str((Path(tmp) / "kit").resolve()))
 
     def test_the_load_step_runs_one_psql_per_table_in_fk_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5570,9 +5576,10 @@ class TestWorkloadDerivation(unittest.TestCase):
         kinds = {p[0]: p[1] for p in shape.params}
         # A sampled primary key would collide with the row it was sampled from.
         self.assertEqual(kinds["p1"], "int")
-        # No relationship is declared here, so the column samples itself.
-        self.assertEqual(shape.params[1], ("p2", "sample", ("orders", "customer_id")))
-        self.assertEqual(shape.params[2], ("p3", "sample", ("orders", "quantity")))
+        # No relationship is declared here, so the columns come from one sampled
+        # row of the table itself.
+        self.assertEqual(shape.params[1], ("p2", "row", ("orders", "customer_id", 0)))
+        self.assertEqual(shape.params[2], ("p3", "row", ("orders", "quantity", 0)))
 
     def test_a_function_call_in_values_is_not_mistaken_for_the_row(self):
         # The row is the outer parenthesis. Reading the innermost one would map
@@ -5589,13 +5596,14 @@ class TestWorkloadDerivation(unittest.TestCase):
         )]))
         # $1 and $2 keep their own columns rather than shifting.
         self.assertEqual(shape.params, (("p1", "int", 63),
-                                        ("p2", "sample", ("orders", "quantity"))))
+                                        ("p2", "row", ("orders", "quantity", 0))))
 
     def test_multi_row_values_bind_every_row(self):
         shape = only_shape(derive([statement(
             "INSERT INTO orders (id, quantity) VALUES ($1, $2), ($3, $4)"
         )]))
-        self.assertEqual([p[1] for p in shape.params], ["int", "sample", "int", "sample"])
+        self.assertEqual([p[1] for p in shape.params], ["int", "row", "int", "row"])
+        self.assertEqual(shape.params[3][2], ("orders", "quantity", 1))
 
     def test_a_key_that_is_also_a_foreign_key_samples_its_parent(self):
         # A unique foreign key (one payment per order) must point at a row that
@@ -5714,12 +5722,11 @@ class TestWorkloadDerivation(unittest.TestCase):
         self.assertIn("$1", draft.skipped[0][1])
         self.assertIn("statement(s)", draft.skipped[-1][0])
 
-    def test_a_count_is_never_transcribed(self):
-        # Emitted kit files may not carry a COUNT. The statement is reported, not
-        # silently dropped -- and the report itself must not quote it.
-        draft = derive([statement("SELECT count(*) FROM orders WHERE note = $1")])
+    def test_a_listed_count_is_not_quoted(self):
+        # A statement left out for another reason is listed, but the README
+        # carries that list and may not carry a COUNT.
+        draft = derive([statement("SELECT count(*) FROM orders WHERE note = abs($1)")])
         self.assertEqual(draft.shapes, ())
-        self.assertIn("COUNT", draft.skipped[0][1])
         self.assertNotIn("COUNT(", " ".join(draft.skipped[0]).upper().replace(" (", "("))
 
     def test_an_unbindable_placeholder_is_reported_by_number(self):
@@ -5795,7 +5802,7 @@ class TestWorkloadEmission(unittest.TestCase):
     ROWS = [
         statement(f"SELECT id FROM {KIT_SCHEMA}.customer WHERE status = $1", calls=300),
         statement("INSERT INTO orders (id, quantity) VALUES ($1, $2)", calls=100),
-        statement("SELECT count(*) FROM orders"),
+        statement("SELECT id FROM orders WHERE quantity = abs($1)"),
     ]
 
     def workload(self, rows=None):
@@ -5813,8 +5820,7 @@ class TestWorkloadEmission(unittest.TestCase):
         self.assertIn("THIS FILE IS A STUB", text)
 
     def test_the_draft_passes_the_emitted_file_audit(self):
-        self.assertEqual(dbprofiler.audit_emitted(self.workload()), [])
-        self.assertNotIn("COUNT(", self.workload().upper())
+        self.assertEqual(dbprofiler.audit_kit_file(dbprofiler.KIT_WORKLOAD, self.workload()), [])
 
     def test_the_draft_is_valid_python(self):
         compile(self.workload(), "workload.py", "exec")
@@ -5822,7 +5828,7 @@ class TestWorkloadEmission(unittest.TestCase):
     def test_what_was_not_modeled_is_listed_with_a_reason(self):
         text = self.workload()
         self.assertIn("NOT MODELED", text)
-        self.assertIn("COUNT", text)
+        self.assertIn("abs($1)", text)
         readme = dbprofiler.build_kit(shop_profile(), statements=self.ROWS).files["README.md"]
         self.assertIn("not modeled", readme.lower())
 
@@ -6027,7 +6033,7 @@ class TestReproduceWorkloadSteps(unittest.TestCase):
     def run_with_spy(self, kit, steps, output=DBWORKLOAD_OUTPUT_WITH_OPS, **extra):
         calls = []
 
-        def spy(argv, config, what):
+        def spy(argv, config, what, cwd=None):
             calls.append((what, list(argv), dict(config.env)))
             return output if (what == "dbworkload" and "run" in argv) else ""
 
@@ -6333,6 +6339,339 @@ class TestCIWorkflow(unittest.TestCase):
         for match in re.finditer(r"uses:\s*(\S+)", self.text):
             with self.subTest(action=match.group(1)):
                 self.assertRegex(match.group(1), r"@v\d+$")
+
+
+
+# ---------------------------------------------------------------------------
+# Draft fidelity: locking clauses, function arguments, duplicates, aggregates,
+# inferred transactions, histogram-shaped generation, fan-out bounds.
+# ---------------------------------------------------------------------------
+
+
+class TestDraftLockingClauses(unittest.TestCase):
+    def test_for_update_of_an_alias_is_not_read_as_a_table(self):
+        # `UPDATE` inside `FOR UPDATE OF c` once matched the table pattern and
+        # reported a read of a table called "of".
+        shape = only_shape(derive([statement(
+            "SELECT o.quantity, c.status FROM orders o JOIN customer c ON c.id = o.customer_id "
+            "WHERE o.id = $1 FOR UPDATE OF c"
+        )]))
+        self.assertEqual(shape.params, (("p1", "sample", ("orders", "id")),))
+        self.assertTrue(shape.sql.endswith("FOR UPDATE OF c"))
+
+    def test_other_locking_clauses_are_accepted_too(self):
+        for clause in ("FOR SHARE", "FOR NO KEY UPDATE SKIP LOCKED", "FOR UPDATE NOWAIT"):
+            with self.subTest(clause=clause):
+                only_shape(derive([statement(
+                    f"SELECT quantity FROM orders WHERE id = $1 {clause}"
+                )]))
+
+
+class TestDraftFunctionArguments(unittest.TestCase):
+    def test_a_placeholder_beside_one_column_in_a_call_samples_that_column(self):
+        # pg_stat_statements normalizes the literal 0 in coalesce(sum(x), 0).
+        shape = only_shape(derive([statement(
+            "SELECT coalesce(sum(quantity), $2) FROM orders WHERE note = $1"
+        )]))
+        self.assertEqual(shape.params[1], ("p2", "sample", ("orders", "quantity")))
+
+    def test_a_date_trunc_unit_is_reported_not_guessed(self):
+        # The unit is text; sampling created_at for it would fail at run time,
+        # and the original 'hour' or 'day' is not recoverable.
+        draft = derive([statement(
+            "SELECT date_trunc($2, created_at), count(*) FROM customer "
+            "WHERE status = $1 GROUP BY 1"
+        )])
+        self.assertEqual(draft.shapes, ())
+        self.assertIn("date_trunc", draft.skipped[0][1])
+
+    def test_a_call_whose_arguments_differ_in_type_is_not_bound(self):
+        draft = derive([statement("SELECT round(quantity, $2) FROM orders WHERE note = $1")])
+        self.assertEqual(draft.shapes, ())
+
+    def test_a_call_with_no_column_still_cannot_be_bound(self):
+        draft = derive([statement("SELECT id FROM orders WHERE quantity = abs($1)")])
+        self.assertEqual(draft.shapes, ())
+        self.assertIn("$1", draft.skipped[0][1])
+
+
+class TestDraftDuplicateStatements(unittest.TestCase):
+    def test_one_text_under_several_queryids_is_one_shape(self):
+        # Parameter types are part of a queryid, so a column bound to NULL on
+        # some calls and to a string on others is recorded twice.
+        text = "SELECT id FROM orders WHERE note = $1"
+        shape = only_shape(derive([statement(text, calls=700), statement(text, calls=300)]))
+        self.assertEqual(shape.weight, 1000)
+
+    def test_whitespace_differences_do_not_split_a_shape(self):
+        shape = only_shape(derive([
+            statement("SELECT id FROM orders WHERE note = $1", calls=5),
+            statement("SELECT id\n  FROM orders\n WHERE note = $1", calls=5),
+        ]))
+        self.assertEqual(shape.weight, 10)
+
+
+class TestDraftAggregates(unittest.TestCase):
+    def test_a_count_is_transcribed_into_the_workload(self):
+        shape = only_shape(derive([statement(
+            "SELECT note, count(*) FROM orders WHERE customer_id = $1 GROUP BY note"
+        )]))
+        self.assertIn("count(*)", shape.sql)
+        self.assertEqual(shape.params, (("p1", "sample", ("orders", "customer_id")),))
+
+    def test_workload_py_may_carry_the_sources_count_but_nothing_else_may(self):
+        rows = [statement("SELECT count(*) FROM orders WHERE note = $1", calls=50)]
+        kit = dbprofiler.build_kit(shop_profile(), statements=rows)
+        self.assertIn("count(*)", kit.files[dbprofiler.KIT_WORKLOAD])
+        self.assertEqual(dbprofiler.audit_kit_file(dbprofiler.KIT_WORKLOAD, kit.files[dbprofiler.KIT_WORKLOAD]), [])
+        for name, text in kit.files.items():
+            if name != dbprofiler.KIT_WORKLOAD:
+                with self.subTest(name=name):
+                    self.assertNotIn("COUNT(", " ".join(text.split()).upper().replace(" (", "("))
+
+    def test_a_count_outside_shapes_still_fails_the_workload_audit(self):
+        text = "SHAPES: tuple = ()\n\nprobe = 'SELECT count(*) FROM t'\n"
+        self.assertTrue(dbprofiler.audit_kit_file(dbprofiler.KIT_WORKLOAD, text))
+
+    def test_the_readme_still_withholds_count_text(self):
+        rows = [statement("SELECT count(*) FROM orders WHERE note = abs($1)", calls=50)]
+        readme = dbprofiler.build_kit(shop_profile(), statements=rows).files[dbprofiler.KIT_README]
+        self.assertNotIn("COUNT(", readme.upper().replace(" (", "("))
+
+
+class TestDraftInsertRows(unittest.TestCase):
+    def test_an_inserts_own_columns_come_from_one_sampled_row(self):
+        rows = [statement("INSERT INTO orders (id, quantity, note) VALUES ($1, $2, $3)")]
+        text = dbprofiler.build_kit(shop_profile(), statements=rows).files[dbprofiler.KIT_WORKLOAD]
+        ns = load_emitted_workload(text)
+        w = ns["Workload"]({})
+        # Sampled rows pair a note with its quantity; a NULL note rides along.
+        w.setup(FakeConnection(rows=((None, 1), ("rush", 99))), 0, 1)
+        for _ in range(50):
+            conn = FakeConnection()
+            w.loop()[0](conn)
+            values = conn.log[0][1]
+            self.assertIn((values["p3"], values["p2"]), {(None, 1), ("rush", 99)})
+
+    def test_a_partial_index_conflict_target_is_not_modeled(self):
+        draft = derive([statement(
+            "INSERT INTO orders (id, note) VALUES ($1, $2) "
+            "ON CONFLICT (note) WHERE quantity IN ($3, $4) DO NOTHING RETURNING id"
+        )])
+        self.assertEqual(draft.shapes, ())
+        self.assertIn("ON CONFLICT", draft.skipped[0][1])
+
+    def test_a_plain_conflict_target_is_still_drafted(self):
+        only_shape(derive([statement(
+            "INSERT INTO orders (id, note) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING"
+        )]))
+
+
+class TestDraftWrittenTimes(unittest.TestCase):
+    def test_an_update_stamps_the_current_time(self):
+        shape = only_shape(derive([statement(
+            "UPDATE customer SET status = $1, created_at = $2 WHERE id = $3"
+        )]))
+        self.assertEqual(shape.params[1], ("p2", "now", "timestamptz"))
+        self.assertEqual(shape.params[2], ("p3", "sample", ("customer", "id")))
+
+    def test_an_insert_writes_the_current_time(self):
+        shape = only_shape(derive([statement(
+            "INSERT INTO customer (id, status, created_at) VALUES ($1, $2, $3)"
+        )]))
+        self.assertEqual(shape.params[2], ("p3", "now", "timestamptz"))
+
+    def test_a_timestamp_in_a_predicate_is_still_sampled(self):
+        shape = only_shape(derive([statement(
+            "SELECT id FROM customer WHERE created_at >= $1"
+        )]))
+        self.assertEqual(shape.params[0], ("p1", "sample", ("customer", "created_at")))
+
+    def test_workers_in_different_processes_mint_different_keys(self):
+        rows = [statement("INSERT INTO customer (id, status) VALUES ($1, $2)")]
+        text = dbprofiler.build_kit(shop_profile(), statements=rows).files[dbprofiler.KIT_WORKLOAD]
+        ns = load_emitted_workload(text)
+        minted = []
+        for pid in (1001, 1002):
+            with mock.patch.object(os, "getpid", return_value=pid):
+                w = ns["Workload"]({})
+                w.setup(FakeConnection(), 0, 1)
+            conn = FakeConnection()
+            w.loop()[0](conn)
+            minted.append(conn.log[0][1]["p1"])
+        self.assertNotEqual(minted[0], minted[1])
+
+
+class TestDraftInferredTransactions(unittest.TestCase):
+    def test_writes_with_identical_call_counts_become_one_transaction(self):
+        draft = derive([
+            statement("SELECT quantity FROM orders WHERE id = $1 FOR UPDATE", calls=5000),
+            statement("INSERT INTO orders (id, quantity) VALUES ($1, $2)", calls=5000),
+            statement("UPDATE customer SET status = $1 WHERE id = $2", calls=5000),
+            statement("SELECT id FROM customer WHERE status = $1", calls=9000),
+        ])
+        self.assertEqual(len(draft.shapes), 2)
+        grouped = next(s for s in draft.shapes if s.then)
+        self.assertEqual(grouped.weight, 5000)
+        texts = [grouped.sql] + [sql for sql, _ in grouped.then]
+        # Locking read first, then the insert, then the update.
+        self.assertTrue(texts[0].startswith("SELECT"))
+        self.assertTrue(texts[1].startswith("INSERT"))
+        self.assertTrue(texts[2].startswith("UPDATE"))
+
+    def test_reads_alone_are_not_grouped(self):
+        draft = derive([
+            statement("SELECT id FROM customer WHERE status = $1", calls=5000),
+            statement("SELECT id FROM orders WHERE note = $1", calls=5000),
+        ])
+        self.assertEqual(len(draft.shapes), 2)
+        self.assertTrue(all(not s.then for s in draft.shapes))
+
+    def test_rare_statements_are_not_grouped_on_a_coincidence(self):
+        draft = derive([
+            statement("INSERT INTO orders (id, quantity) VALUES ($1, $2)", calls=3),
+            statement("UPDATE customer SET status = $1 WHERE id = $2", calls=3),
+        ])
+        self.assertTrue(all(not s.then for s in draft.shapes))
+
+    def test_a_grouped_transaction_runs_every_statement_in_one_transaction(self):
+        rows = [
+            statement("INSERT INTO orders (id, quantity) VALUES ($1, $2)", calls=5000),
+            statement("UPDATE customer SET status = $1 WHERE id = $2", calls=5000),
+        ]
+        text = dbprofiler.build_kit(shop_profile(), statements=rows).files[dbprofiler.KIT_WORKLOAD]
+        ns = load_emitted_workload(text)
+        w = ns["Workload"]({})
+        conn = TransactionalFakeConnection()
+        w.setup(conn, 0, 1)
+        conn.log.clear()
+        w.loop()[0](conn)
+        self.assertEqual(conn.transactions, 1)
+        self.assertEqual([sql.split()[0] for sql, _ in conn.log], ["INSERT", "UPDATE"])
+
+
+class TransactionalFakeConnection(FakeConnection):
+    def __init__(self, rows=(("sampled",),)):
+        super().__init__(rows)
+        self.transactions = 0
+
+    @contextlib.contextmanager
+    def transaction(self):
+        self.transactions += 1
+        yield
+
+
+class TestHistogramShapedGeneration(unittest.TestCase):
+    def generator(self, data_type, **overrides):
+        return dbprofiler.column_generator(kit_column("c", data_type, **overrides))
+
+    def test_a_histogram_selects_the_distribution_generator(self):
+        kind, args = self.generator("integer", histogram_bounds=["1", "10", "1000"])
+        self.assertEqual(kind, "custom")
+        self.assertEqual(args["path"], dbprofiler.KIT_DISTRIBUTIONS)
+        self.assertEqual(args["bounds"], [1, 10, 1000])
+        self.assertEqual(args["mcv_share"], 0.0)
+
+    def test_most_common_values_keep_their_share_and_the_tail_is_kept(self):
+        kind, args = self.generator(
+            "numeric(12,2)",
+            most_common_values=["2.83", "3.80"],
+            most_common_freqs=[0.15, 0.05],
+            null_fraction=0.2,
+            histogram_bounds=["1.00", "50.00", "1096.63"],
+        )
+        self.assertEqual(kind, "custom")
+        self.assertEqual(args["mcv"], ["2.83", "3.80"])
+        # 0.20 of all rows, over the 0.80 that are not null.
+        self.assertAlmostEqual(args["mcv_share"], 0.25)
+        self.assertEqual(args["bounds"], [1.0, 50.0, 1096.63])
+        self.assertEqual(args["round"], 2)
+
+    def test_timestamps_become_epoch_microseconds(self):
+        _, args = self.generator(
+            "timestamp with time zone",
+            histogram_bounds=["2024-01-01 00:00:00+00", "2024-01-01 00:00:01.5+00"],
+        )
+        self.assertEqual(args["kind"], "timestamptz")
+        self.assertEqual(args["bounds"][1] - args["bounds"][0], 1_500_000)
+
+    def test_most_common_values_without_a_histogram_stay_a_choice(self):
+        kind, _ = self.generator(
+            "text", most_common_values=["a", "b"], most_common_freqs=[0.5, 0.5],
+        )
+        self.assertEqual(kind, "choice")
+
+    def test_unique_columns_still_warn(self):
+        column = kit_column("id", "integer", table="t", histogram_bounds=["1", "100"])
+        warnings = dbprofiler._unique_column_warnings(
+            [kit_table("t", [column])], [kit_index("t", "t_pkey", ["id"], is_primary=True)],
+        )
+        self.assertEqual(len(warnings), 1)
+
+    def test_the_kit_ships_the_generator_and_the_yaml_points_at_it(self):
+        column = kit_column("n", "integer", table="parent", histogram_bounds=["1", "9"])
+        kit = dbprofiler.build_kit(kit_profile(tables=[kit_table("parent", [column])]))
+        self.assertIn(dbprofiler.KIT_DISTRIBUTIONS, kit.files)
+        self.assertIn(f'path: "{dbprofiler.KIT_DISTRIBUTIONS}"', kit.files[f"{KIT_SCHEMA}.yaml"])
+
+
+def load_distributions():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "distributions.py"
+        path.write_text(dbprofiler.EMIT_DISTRIBUTIONS)
+        spec = importlib.util.spec_from_file_location("emitted_distributions", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module.Distributions
+
+
+class TestEmittedDistributions(unittest.TestCase):
+    def test_draws_follow_the_equi_depth_buckets(self):
+        gen = load_distributions()(seed=1, kind="int", bounds=[0, 10, 1000])
+        values = [next(gen) for _ in range(4000)]
+        low = sum(1 for v in values if v <= 10)
+        # Equi-depth: half the rows fall in each bucket despite a 99x width gap.
+        self.assertAlmostEqual(low / len(values), 0.5, delta=0.05)
+        self.assertEqual(min(values) >= 0 and max(values) <= 1000, True)
+
+    def test_mcv_share_is_honoured(self):
+        gen = load_distributions()(seed=2, kind="float", mcv=["7.00"], mcv_weights=[1.0],
+                                   mcv_share=0.3, bounds=[100.0, 200.0], round=2)
+        values = [next(gen) for _ in range(5000)]
+        share = sum(1 for v in values if v == "7.00") / len(values)
+        self.assertAlmostEqual(share, 0.3, delta=0.03)
+        self.assertTrue(all(v == "7.00" or 100.0 <= v <= 200.0 for v in values))
+
+    def test_nulls_are_empty_strings(self):
+        gen = load_distributions()(seed=3, kind="int", bounds=[1, 2], null_pct=1.0)
+        self.assertEqual(next(gen), "")
+
+    def test_timestamptz_renders_with_an_offset(self):
+        gen = load_distributions()(seed=4, kind="timestamptz",
+                                   bounds=[1_704_067_200_000_000, 1_704_067_200_000_001])
+        self.assertTrue(next(gen).startswith("2024-01-01 00:00:00"))
+        self.assertTrue(next(gen).endswith("+00:00"))
+
+    def test_seeded_draws_are_reproducible(self):
+        cls = load_distributions()
+        a, b = cls(seed=5, kind="int", bounds=[0, 99]), cls(seed=5, kind="int", bounds=[0, 99])
+        self.assertEqual([next(a) for _ in range(20)], [next(b) for _ in range(20)])
+
+
+class TestFanOutBounds(unittest.TestCase):
+    def test_children_per_parent_row_is_reported_beside_the_mean(self):
+        # 5000 orders over 1000 users: 5 per user row, 10 per referenced user.
+        by_name = {r.constraint_name: r for r in dbprofiler.normalize_relationships(a_catalog())}
+        fan_out = by_name["orders_user_id_fkey"].fan_out
+        self.assertAlmostEqual(fan_out.parent_mean, 5.0)
+        self.assertAlmostEqual(fan_out.mean, 10.0)
+
+    def test_keys_py_shows_both_bounds(self):
+        rel = kit_relationship("child", "parent")
+        rel["fan_out"]["parent_mean"] = 1.5
+        table = dbprofiler._fan_out_table([rel], KIT_SCHEMA)
+        self.assertIn("1.50", table)
+        self.assertIn("3.00", table)
 
 
 if __name__ == "__main__":

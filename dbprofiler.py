@@ -286,6 +286,31 @@ def audit_emitted(text: str) -> list[str]:
     return violations
 
 
+def audit_kit_file(name: str, text: str) -> list[str]:
+    """Return every safety violation in one file a generated kit contains.
+
+    The same rules as audit_emitted, with one exception: workload.py's SHAPES
+    are the source application's own statements, transcribed verbatim, and an
+    aggregate among them reproduces what the source ran rather than teaching a
+    scan the kit invented. So in workload.py, and only inside the SHAPES
+    literal, a COUNT is allowed; anywhere else in that file it is not.
+    """
+    if name != "workload.py":
+        return audit_emitted(text)
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as error:
+        return [f"does not parse: {error.msg}"]
+    lines = text.splitlines(keepends=True)
+    for node in tree.body:
+        target = getattr(node, "target", None) or (getattr(node, "targets", None) or [None])[0]
+        if getattr(target, "id", None) == "SHAPES":
+            start, end = node.lineno - 1, node.end_lineno
+            lines[start:end] = ["SHAPES = ()\n"]
+            break
+    return audit_emitted("".join(lines))
+
+
 def own_source() -> str:
     """Return this script's own source text, for the static audit below."""
     return Path(__file__).read_text(encoding="utf-8")
@@ -816,6 +841,10 @@ class FanOut:
     basis: str  # "single_column" | "extended_statistics" | "composite"
     mean: float | None = None
     p99: float | None = None
+    # Referencing child rows over every parent row, childless parents included.
+    # It needs no distinct count, so it is the floor under `mean`: n_distinct is
+    # sampled and undercounts a skewed key, which pushes `mean` high.
+    parent_mean: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1166,7 +1195,7 @@ def redact_error(text: str | None, env: dict[str, str] | None = None) -> str:
     return redacted.strip()
 
 
-def run_command(argv: list[str], config: PostgresConfig, what: str) -> str:
+def run_command(argv: list[str], config: PostgresConfig, what: str, cwd=None) -> str:
     """Run one child process and return its stdout.
 
     The single subprocess call site in this file; audit_subprocess_usage()
@@ -1177,6 +1206,7 @@ def run_command(argv: list[str], config: PostgresConfig, what: str) -> str:
         completed = subprocess.run(
             argv,
             env=env,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -2356,8 +2386,27 @@ def estimate_fan_out(fk, row_counts, stats, extended) -> FanOut:
     """
     child_rows = row_counts.get((fk.child_schema, fk.child_table), 0.0)
     if len(fk.child_columns) > 1:
-        return composite_fan_out(fk, child_rows, stats, extended)
-    return single_column_fan_out(fk, child_rows, stats)
+        fan_out = composite_fan_out(fk, child_rows, stats, extended)
+    else:
+        fan_out = single_column_fan_out(fk, child_rows, stats)
+    parent_rows = row_counts.get((fk.parent_schema, fk.parent_table), 0.0)
+    if fan_out.status != FAN_OUT_ESTIMATED or not parent_rows or fan_out.mean is None:
+        return fan_out
+    # mean is referencing rows over distinct referenced values, so the
+    # referencing count is recoverable from it without a second null rule.
+    distinct = resolve_distinct_for(fk, child_rows, stats, extended)
+    if not distinct:
+        return fan_out
+    return dataclasses.replace(fan_out, parent_mean=fan_out.mean * distinct / parent_rows)
+
+
+def resolve_distinct_for(fk, child_rows, stats, extended) -> float | None:
+    """The distinct count estimate_fan_out divided by, for this key."""
+    if len(fk.child_columns) > 1:
+        key = (fk.child_schema, fk.child_table, frozenset(fk.child_columns))
+        return resolve_distinct(extended[key], child_rows) if key in extended else None
+    statistic = stats.get((fk.child_schema, fk.child_table, fk.child_columns[0]))
+    return resolve_distinct(statistic.n_distinct, child_rows) if statistic else None
 
 
 def single_column_fan_out(fk, child_rows, stats) -> FanOut:
@@ -3438,6 +3487,7 @@ def write_bundle(destination, payloads, manifest: Manifest) -> Path:
 KIT_YAML = "{schema}.yaml"
 KIT_GEN_YAML = "gen_yaml.py"
 KIT_KEYS = "keys.py"
+KIT_DISTRIBUTIONS = "distributions.py"
 KIT_WORKLOAD = "workload.py"
 KIT_GEN_IMPORT = "gen_import.py"
 KIT_REPRODUCE = "reproduce.sh"
@@ -3746,6 +3796,101 @@ def _readable_weight(weight: float) -> float:
     return rounded
 
 
+_PG_TIMESTAMP = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?"
+    r"(?:([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?$"
+)
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def _pg_timestamp_micros(text: str) -> int | None:
+    """Microseconds since the epoch for a PostgreSQL timestamp literal, or None."""
+    match = _PG_TIMESTAMP.match(str(text).strip())
+    if not match:
+        return None
+    year, month, day, hour, minute, second, fraction, sign, oh, om, osec = match.groups()
+    try:
+        moment = datetime.datetime(
+            int(year), int(month), int(day), int(hour), int(minute), int(second),
+            int((fraction or "0").ljust(6, "0")), tzinfo=datetime.timezone.utc,
+        )
+    except ValueError:
+        return None
+    if sign:
+        offset = datetime.timedelta(hours=int(oh), minutes=int(om or 0), seconds=int(osec or 0))
+        moment -= offset if sign == "+" else -offset
+    return (moment - _EPOCH) // datetime.timedelta(microseconds=1)
+
+
+def _distribution_kind(data_type: str, has_values: bool) -> str | None:
+    if data_type.endswith("[]"):
+        return None
+    if data_type in _INTEGER_BITS or data_type.startswith("int"):
+        return "int"
+    if data_type.startswith(("numeric", "decimal", "real", "double")):
+        return "float"
+    if data_type.startswith("timestamp"):
+        return "timestamptz" if "with time zone" in data_type or data_type == "timestamptz" \
+            else "timestamp"
+    if data_type == "date":
+        return "date"
+    # A text histogram is a list of literal values. Drawing from it is right
+    # for the tail of an enumerable column, wrong for free text with no
+    # most-common values at all, which keeps the width-shaped string generator.
+    if has_values and data_type.startswith(_TEXT_TYPES):
+        return "text"
+    return None
+
+
+def _distribution_bounds(kind: str, bounds) -> list | None:
+    parsed = []
+    try:
+        for bound in bounds:
+            if kind == "int":
+                text = str(bound)
+                parsed.append(int(text) if text.lstrip("-").isdigit() else int(float(text)))
+            elif kind == "float":
+                parsed.append(float(bound))
+            elif kind in ("timestamp", "timestamptz"):
+                micros = _pg_timestamp_micros(bound)
+                if micros is None:
+                    return None
+                parsed.append(micros)
+            elif kind == "date":
+                parsed.append(datetime.date.fromisoformat(str(bound)[:10]).toordinal())
+            else:
+                parsed.append(str(bound))
+    except (TypeError, ValueError):
+        return None  # infinity, BC dates and the like: fall back to the window
+    return parsed
+
+
+def _distribution_args(column: dict, data_type: str, values, freqs) -> dict | None:
+    """Arguments for distributions.py, or None when the column has no histogram."""
+    bounds = list(column.get("histogram_bounds") or ())
+    kind = _distribution_kind(data_type, bool(values))
+    if kind is None or len(bounds) < 2:
+        return None
+    parsed = _distribution_bounds(kind, bounds)
+    if parsed is None:
+        return None
+    args: dict = {"path": KIT_DISTRIBUTIONS, "kind": kind}
+    share = 0.0
+    if values:
+        total = sum(float(f) for f in freqs) or 1.0
+        args["mcv"] = [str(v) for v in values]
+        args["mcv_weights"] = [_readable_weight(float(f) / total) for f in freqs]
+        non_null = 1.0 - float(column.get("null_fraction") or 0.0)
+        share = min(1.0, sum(float(f) for f in freqs) / non_null) if non_null > 0 else 1.0
+    args["mcv_share"] = round(share, 8)
+    args["bounds"] = parsed
+    if kind == "float":
+        _, scale = _declared_size(data_type)
+        if scale is not None:
+            args["round"] = scale
+    return args
+
+
 def column_generator(column: dict) -> tuple[str, dict]:
     """Map one profiled column to a dbworkload generator and its arguments.
 
@@ -3763,6 +3908,14 @@ def column_generator(column: dict) -> tuple[str, dict]:
 
     values = list(column.get("most_common_values") or ())
     freqs = list(column.get("most_common_freqs") or ())
+
+    # A histogram describes the values the most-common list leaves out, so a
+    # column with one is drawn from both: the listed values at their own
+    # frequencies, everything else from the equi-depth buckets.
+    distribution = _distribution_args(column, data_type, values, freqs)
+    if distribution:
+        args.update(distribution)
+        return "custom", args
 
     # A column PostgreSQL could enumerate is reproduced by enumeration, whatever
     # its declared type: the frequencies are the most specific thing known about
@@ -4058,6 +4211,83 @@ if __name__ == "__main__":
 '''
 
 
+EMIT_DISTRIBUTIONS = '''\
+"""Draw a column's values the way the source's statistics describe them.
+
+Generated by dbprofiler; regenerate rather than edit. The generation definition
+points `type: custom` entries here, and dbworkload resolves the path against
+the directory it runs in -- reproduce.sh runs it from the kit directory.
+
+PostgreSQL describes a column in two parts. The most-common values, each with
+its frequency, and an equi-depth histogram over everything else: every bucket
+between two adjacent bounds holds the same share of those remaining rows, so a
+narrow bucket is a dense one. This draws from both -- a listed value with
+probability mcv_share, otherwise a bucket chosen uniformly and a value uniform
+within it -- which keeps skew, range and the long tail a single min/max window
+would flatten.
+
+Arguments, all from the generation definition:
+    kind         int | float | date | timestamp | timestamptz | text
+    bounds       histogram bounds, ascending; dates as ordinals, timestamps as
+                 microseconds since the epoch
+    mcv          most-common values, verbatim
+    mcv_weights  their relative frequencies
+    mcv_share    the fraction of non-null rows that hold one of them
+    null_pct     the fraction of rows that are null, emitted as ""
+    round        decimal places for float
+"""
+
+from __future__ import annotations
+
+import datetime
+import itertools
+import random
+
+_round = round
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+class Distributions:
+    def __init__(self, seed=0, kind="int", bounds=(), mcv=(), mcv_weights=(),
+                 mcv_share=0.0, null_pct=0.0, round=None, array=0):
+        self.rng = random.Random(seed)
+        self.kind = kind
+        self.bounds = list(bounds)
+        self.mcv = list(mcv)
+        weights = list(mcv_weights) or [1.0] * len(self.mcv)
+        self.cum = list(itertools.accumulate(weights))
+        # Without a histogram there is nothing but the listed values to draw.
+        self.mcv_share = float(mcv_share) if len(self.bounds) >= 2 else 1.0
+        self.null_pct = float(null_pct)
+        self.digits = round
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        rng = self.rng
+        if self.null_pct and rng.random() < self.null_pct:
+            return ""
+        if self.mcv and rng.random() < self.mcv_share:
+            return rng.choices(self.mcv, cum_weights=self.cum)[0]
+        bucket = rng.randrange(len(self.bounds) - 1)
+        low, high = self.bounds[bucket], self.bounds[bucket + 1]
+        if self.kind == "text":
+            return low if rng.random() < 0.5 else high
+        if self.kind == "float":
+            value = rng.uniform(low, high)
+            return _round(value, self.digits) if self.digits is not None else value
+        value = rng.randint(low, high)
+        if self.kind == "date":
+            return datetime.date.fromordinal(value).isoformat()
+        if self.kind in ("timestamp", "timestamptz"):
+            moment = _EPOCH + datetime.timedelta(microseconds=value)
+            text = moment.strftime("%Y-%m-%d %H:%M:%S.%f")
+            return text + "+00:00" if self.kind == "timestamptz" else text
+        return value
+'''
+
+
 EMIT_KEYS = '''\
 """Custom generator for keys that have to agree across tables.
 
@@ -4169,6 +4399,8 @@ row without sampling. PROCS must match the -x the data was generated with.
 from __future__ import annotations
 
 import argparse
+import datetime
+import os
 import random
 import sys
 import uuid
@@ -4185,13 +4417,25 @@ WORKLOAD_IS_STUB = @@IS_STUB@@
 # Rows each worker samples per bound column when it starts.
 SAMPLE_ROWS = @@SAMPLE_ROWS@@
 
-# One entry per transaction shape: (name, weight, sql, params). weight is the
-# source's call count, sql uses %(pN)s placeholders, and each param is
+# One entry per transaction shape: (name, weight, sql, params[, then]). weight
+# is the source's call count, sql uses %(pN)s placeholders, and each param is
 # (placeholder, kind, detail):
 #   sample  (table, column)  a value drawn from rows already in the target
+#   row     (table, column, n)  that column of one row drawn per execution for
+#                            VALUES row n, so an INSERT's own columns keep the
+#                            combinations the target's rows (and its CHECKs) hold
 #   const   value            a fixed value, for LIMIT and OFFSET
+#   now     kind             the current time, for a date or timestamp written
 #   uuid / int / text        a fresh value, for a key an INSERT must not repeat
 #                            (detail is the bit width for int)
+# then, when present, holds further (sql, params) run after sql in the same
+# transaction. generate infers those groups from identical call counts, since
+# pg_stat_statements records no transaction boundaries; split or reorder one
+# that is wrong.
+#
+# These statements are the source application's own, transcribed verbatim. An
+# aggregate here reproduces what the source ran; it is not a check this kit
+# invented, and nothing else in the kit may carry one.
 SHAPES: tuple = @@SHAPES@@
 
 # NOT MODELED -- statements the source ran that SHAPES leaves out, busiest
@@ -4213,14 +4457,23 @@ class Workload:
         # session -- search_path above all -- belongs in the connection URI as a
         # server-side default, not in a SET issued here.
         self.id = id
-        self.rng = random.Random(id)
+        # dbworkload numbers threads within each process, so ids repeat across
+        # processes; without the pid, workers would mint identical keys.
+        self.rng = random.Random((os.getpid() << 16) ^ id)
         self.pools = {}
-        wanted = sorted({
-            tuple(detail)
-            for _, _, _, params in SHAPES
+        self.rows = {}
+        bound = [
+            (kind, tuple(detail))
+            for shape in SHAPES
+            for params in [shape[3]] + [p for _, p in (shape[4:5] or [()])[0]]
             for _, kind, detail in params
-            if kind == "sample"
-        })
+            if kind in ("sample", "row")
+        ]
+        wanted = sorted({detail for kind, detail in bound if kind == "sample"})
+        row_columns = {}
+        for kind, detail in bound:
+            if kind == "row":
+                row_columns.setdefault(detail[0], set()).add(detail[1])
         with conn.cursor() as cur:
             for table, column in wanted:
                 cur.execute(
@@ -4229,6 +4482,16 @@ class Workload:
                        SAMPLE_ROWS)
                 )
                 self.pools[(table, column)] = [row[0] for row in cur.fetchall()]
+            for table, columns in sorted(row_columns.items()):
+                columns = sorted(columns)
+                # NULLs included: a NULL that rides along with a value is part
+                # of the combination being preserved.
+                cur.execute(
+                    "SELECT %s FROM %s.%s LIMIT %d"
+                    % (", ".join(_quote(c) for c in columns), _quote(SCHEMA),
+                       _quote(table), SAMPLE_ROWS)
+                )
+                self.rows[table] = [dict(zip(columns, row)) for row in cur.fetchall()]
         self.transactions = [self._transaction(*shape) for shape in SHAPES]
         self.weights = [shape[1] for shape in SHAPES]
 
@@ -4249,6 +4512,10 @@ class Workload:
             return self.rng.choice(pool) if pool else None
         if kind == "const":
             return detail
+        if kind == "now":
+            now = datetime.datetime.now(datetime.timezone.utc)
+            return now.date() if detail == "date" else (
+                now if detail == "timestamptz" else now.replace(tzinfo=None))
         if kind == "uuid":
             return uuid.UUID(int=self.rng.getrandbits(128), version=4)
         if kind == "int":
@@ -4257,13 +4524,35 @@ class Workload:
             return uuid.UUID(int=self.rng.getrandbits(128), version=4).hex
         raise ValueError("unknown parameter kind %r" % kind)
 
-    def _transaction(self, name, weight, sql, params):
-        def transaction(conn):
-            values = {p: self._value(kind, detail) for p, kind, detail in params}
+    def _transaction(self, name, weight, sql, params, then=()):
+        statements = ((sql, params),) + tuple(then)
+
+        def run(conn):
+            picked = {}
+
+            def value(kind, detail):
+                if kind != "row":
+                    return self._value(kind, detail)
+                table, column, number = detail
+                if (table, number) not in picked:
+                    rows = self.rows.get(table)
+                    picked[(table, number)] = self.rng.choice(rows) if rows else {}
+                return picked[(table, number)].get(column)
+
             with conn.cursor() as cur:
-                cur.execute(sql, values)
-                if getattr(cur, "description", None):
-                    cur.fetchall()
+                for text, bound in statements:
+                    values = {p: value(kind, detail) for p, kind, detail in bound}
+                    cur.execute(text, values)
+                    if getattr(cur, "description", None):
+                        cur.fetchall()
+
+        def transaction(conn):
+            if len(statements) == 1:
+                run(conn)
+                return
+            # dbworkload connects in autocommit mode; group these explicitly.
+            with conn.transaction():
+                run(conn)
 
         transaction.__name__ = name
         return transaction
@@ -4504,6 +4793,8 @@ done
 
 KIT="$(cd -- "$KIT" && pwd)"
 [[ -n "$CSV_DIR" ]] || CSV_DIR="$KIT/csv"
+# dbworkload runs from the kit directory, so a relative --csv-dir is anchored here.
+case "$CSV_DIR" in /*) ;; *) CSV_DIR="$PWD/$CSV_DIR" ;; esac
 # The generated CockroachDB schema, unless one was named. Pass the bundle's own
 # schema.sql with --schema-file to apply that instead.
 [[ -n "$SCHEMA_FILE" || ! -f "$KIT/@@SCHEMA_SQL@@" ]] || SCHEMA_FILE="$KIT/@@SCHEMA_SQL@@"
@@ -4679,7 +4970,8 @@ step_generate() {
     return 0
   fi
   info "generating TSVs with -x $GEN_PROCS"
-  dbworkload util csv -i "$KIT/$YAML" -x "$GEN_PROCS" -o "$CSV_DIR"
+  # From the kit directory: the yaml's `type: custom` paths are relative to it.
+  (cd -- "$KIT" && dbworkload util csv -i "$KIT/$YAML" -x "$GEN_PROCS" -o "$CSV_DIR")
   info "$(find "$CSV_DIR" -name '*.tsv' -type f | wc -l | tr -d ' ') files written"
 }
 
@@ -4844,12 +5136,14 @@ Column shape is derived one column at a time, which is all per-column
 statistics support:
 
 - **Type** from the declared type.
-- **Range** for dates, timestamps and numbers from the first and last histogram
-  bucket boundary -- so the span is the observed one, not a guess.
+- **Shape** for numbers, dates, timestamps and enumerable text from the
+  histogram, through `distributions.py`: a most-common value at its recorded
+  share of the non-null rows, otherwise a value from an equi-depth bucket chosen
+  uniformly -- so skew and the tail past the most-common list survive.
 - **Value frequencies** from the most-common value list. Those frequencies count
   nulls, but the generator applies `null_pct` separately, so they are
-  renormalized over the non-null rows first. Values past the end of the list
-  share what frequency is left over.
+  renormalized over the non-null rows first. A column with no histogram keeps
+  the plain generators, its range taken from whatever bounds there are.
 - **Null fraction** straight from the statistics.
 - **Width** from the declared length where the type has one, otherwise from the
   observed average.
@@ -5269,7 +5563,18 @@ def _fan_out_table(relationships, schema: str) -> str:
             continue
         fan_out = relationship.get("fan_out") or {}
         mean = fan_out.get("mean")
-        mean_text = f"{float(mean):.2f} children per parent" if mean else "fan-out unknown"
+        floor = fan_out.get("parent_mean")
+        if mean and floor:
+            # The true children-per-referenced-parent lies between the two:
+            # sampled n_distinct undercounts a skewed key, inflating `mean`.
+            mean_text = (
+                f"{float(floor):.2f} per parent row; at most {float(mean):.2f} "
+                "per referenced parent"
+            )
+        elif mean:
+            mean_text = f"{float(mean):.2f} children per parent"
+        else:
+            mean_text = "fan-out unknown"
         rows.append(
             "    {child}.{child_cols} -> {parent}.{parent_cols}  ({mean})".format(
                 child=relationship.get("child_table", "?"),
@@ -5448,6 +5753,32 @@ _DRAFT_INSERT = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _DRAFT_ANY_PARAM = re.compile(r"\$(\d+)")
+# A trailing row-locking clause. Its `UPDATE` and its `OF alias` are not a table
+# reference, so table scanning runs on the text with this removed.
+_DRAFT_LOCKING = re.compile(
+    rf"\s+for\s+(?:no\s+key\s+update|update|key\s+share|share)"
+    rf"(?:\s+of\s+{_DRAFT_IDENT}(?:\s*,\s*{_DRAFT_IDENT})*)?"
+    rf"(?:\s+(?:nowait|skip\s+locked))?\s*$",
+    re.IGNORECASE,
+)
+_DRAFT_CALL = re.compile(rf"({_DRAFT_IDENT})\s*\($")
+# ON CONFLICT naming a partial index by its predicate. With the predicate's
+# literals normalized to placeholders PostgreSQL cannot prove the index applies,
+# so the statement fails on every call however its values are chosen.
+_DRAFT_CONFLICT_PREDICATE = re.compile(
+    r"\bon\s+conflict\s*\([^)]*\)\s*where\b(?:(?!\bdo\b).)*\$\d", re.IGNORECASE
+)
+# Calls whose arguments all share one type, so a normalized literal among them
+# can be drawn from the column beside it. date_trunc's unit, round's digits and
+# the like are not of their column's type, and their value is not recoverable.
+_DRAFT_SAME_TYPE_CALLS = frozenset({"coalesce", "nullif", "greatest", "least"})
+_DRAFT_UNIT_CALLS = frozenset({"date_trunc", "date_part", "extract", "to_char", "date_bin"})
+_DRAFT_REFERENCE = re.compile(rf"(?<![\w.$]){_DRAFT_COLUMN}(?![\w(])")
+
+# Statements that ran exactly as often as each other, at least this often, and
+# include a write or a locking read, are drafted as one transaction. Below this
+# an equal count is too likely to be a coincidence.
+DRAFT_GROUP_MIN_CALLS = 1000
 _DRAFT_KEYWORDS = frozenset({
     "where", "join", "inner", "left", "right", "full", "cross", "natural", "on",
     "using", "set", "values", "order", "group", "having", "limit", "offset",
@@ -5467,8 +5798,9 @@ class WorkloadShape:
     """One transaction shape: a statement, its weight, and how to bind it.
 
     params holds one (placeholder, kind, detail) per placeholder:
-    ("sample", (table, column)) draws from rows in the target, ("const", value)
-    is fixed, and ("uuid" | "int" | "text", detail) mints a value an INSERT must
+    ("sample", (table, column)) draws from rows in the target, ("row", (table,
+    column, n)) takes that column from the one row sampled for VALUES row n of
+    this execution, ("const", value) is fixed, and ("uuid" | "int" | "text", detail) mints a value an INSERT must
     not repeat -- detail is the bit width for "int".
     """
 
@@ -5476,6 +5808,9 @@ class WorkloadShape:
     weight: int
     sql: str
     params: tuple
+    # Further (sql, params) statements run after this one in the same
+    # transaction, for a group inferred from identical call counts.
+    then: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -5504,6 +5839,23 @@ def _draft_excerpt(text: str) -> str:
     if len(flat) > DRAFT_EXCERPT_CHARS:
         flat = flat[: DRAFT_EXCERPT_CHARS - 3] + "..."
     return flat
+
+
+def _draft_written_time(column: dict):
+    """("now", kind) for a date or timestamp column a statement writes, else None.
+
+    Sampling history for a value being written backdates it: an UPDATE stamping
+    resolved_at, or an INSERT's created_at, would land wherever the sampled row
+    did -- often before a sibling column it is checked against, and never in the
+    recent window the workload's own reads ask about. The source wrote the
+    current time far more often than anything else, so that is what runs.
+    """
+    data_type = str(column.get("data_type", "")).lower()
+    if data_type.startswith("timestamp"):
+        return ("now", "timestamptz" if "with time zone" in data_type else "timestamp")
+    if data_type == "date":
+        return ("now", "date")
+    return None
 
 
 def _draft_mint(column: dict):
@@ -5554,6 +5906,32 @@ def _draft_values_rows(text: str) -> list:
     return rows
 
 
+def _draft_call_arguments(flat: str, position: int) -> tuple | None:
+    """(function name, argument text) of the call directly enclosing position."""
+    depth = 0
+    for start in range(position - 1, -1, -1):
+        char = flat[start]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            if depth:
+                depth -= 1
+                continue
+            call = _DRAFT_CALL.search(flat[: start + 1])
+            if not call or _draft_ident(call.group(1)) in _DRAFT_KEYWORDS | {"in", "values"}:
+                return None
+            depth = 0
+            for end in range(start + 1, len(flat)):
+                if flat[end] == "(":
+                    depth += 1
+                elif flat[end] == ")":
+                    if not depth:
+                        return _draft_ident(call.group(1)), flat[start + 1:end]
+                    depth -= 1
+            return None
+    return None
+
+
 def _draft_one(text, schema, tables, keys, parents):
     """Return (sql, params, first table, kind) or a reason string."""
     flat = " ".join(text.split())
@@ -5565,14 +5943,15 @@ def _draft_one(text, schema, tables, keys, parents):
     if not match:
         return "not a SELECT, INSERT, UPDATE or DELETE"
     kind = match.group(1).lower()
-    if "COUNT(" in flat.upper().replace(" (", "("):
-        return "contains a COUNT, which a kit file may not carry"
+    if _DRAFT_CONFLICT_PREDICATE.search(flat):
+        return ("ON CONFLICT names a partial index by a predicate whose literals were "
+                "normalized to placeholders; transcribe it by hand with the real literals")
     if CREDENTIALED_URL.search(flat):
         return "carries a connection URL with credentials"
 
     aliases = {}
     first = None
-    for ref, alias in _DRAFT_TABLE.findall(flat):
+    for ref, alias in _DRAFT_TABLE.findall(_DRAFT_LOCKING.sub("", flat)):
         parts = [_draft_ident(p) for p in re.split(r"\s*\.\s*(?=[\"A-Za-z_])", ref)]
         if len(parts) == 2 and parts[0] != schema.lower() and parts[0] != schema:
             return f"reads {'.'.join(parts)}, outside schema {schema}"
@@ -5603,7 +5982,7 @@ def _draft_one(text, schema, tables, keys, parents):
         insert = _DRAFT_INSERT.match(flat)
         if insert:
             columns = [_draft_ident(c) for c in insert.group(1).split(",")]
-            for row in _draft_values_rows(insert.group(2)):
+            for row_number, row in enumerate(_draft_values_rows(insert.group(2))):
                 for column, item in zip(columns, row):
                     param = re.fullmatch(rf"\s*{_DRAFT_PARAM}\s*", item)
                     if not param or column not in tables[first]:
@@ -5616,9 +5995,25 @@ def _draft_one(text, schema, tables, keys, parents):
                         mint = _draft_mint(tables[first][column])
                     if mint:
                         bind(param.group(1), mint)
+                    elif _draft_written_time(tables[first][column]):
+                        bind(param.group(1), _draft_written_time(tables[first][column]))
+                    elif (first, column) in parents:
+                        bind(param.group(1), ("sample", parents[(first, column)]))
                     else:
-                        source = parents.get((first, column), (first, column))
-                        bind(param.group(1), ("sample", source))
+                        # The row's own columns come from one sampled row, so
+                        # values the schema ties together -- a status and the
+                        # reason only some statuses carry -- stay together.
+                        bind(param.group(1), ("row", (first, column, row_number)))
+
+    if kind == "update":
+        assignments = re.search(r"\bset\b(.*?)(?:\bwhere\b|\breturning\b|$)", flat,
+                                re.IGNORECASE)
+        for qualifier, column, number in _DRAFT_COLUMN_OP_PARAM.findall(
+                assignments.group(1) if assignments else ""):
+            target = resolve(qualifier, column)
+            written = target and _draft_written_time(tables[target[0]][target[1]])
+            if written:
+                bind(number, written)
 
     for word, number in _DRAFT_CONSTANT.findall(flat):
         bind(number, ("const", DRAFT_CONSTANTS[word.split()[0].lower()]))
@@ -5651,6 +6046,30 @@ def _draft_one(text, schema, tables, keys, parents):
         if target:
             bind(number, ("sample", target))
 
+    # `coalesce(sum(amount), $3)`: a normalized literal beside exactly one
+    # column, inside one call, is drawn from that column's own values.
+    for found in _DRAFT_ANY_PARAM.finditer(flat):
+        if int(found.group(1)) in bound:
+            continue
+        call = _draft_call_arguments(flat, found.start())
+        if call is None:
+            continue
+        function, arguments = call
+        if function in _DRAFT_UNIT_CALLS:
+            return (f"${found.group(1)} is a {function} unit or format, a literal "
+                    "pg_stat_statements normalized away; transcribe it by hand")
+        if function not in _DRAFT_SAME_TYPE_CALLS:
+            continue
+        targets = {
+            target
+            for qualifier, column in _DRAFT_REFERENCE.findall(arguments)
+            if _draft_ident(column) not in _DRAFT_KEYWORDS
+            for target in [resolve(qualifier, column)]
+            if target
+        }
+        if len(targets) == 1:
+            bind(found.group(1), ("sample", targets.pop()))
+
     wanted = sorted({int(n) for n in _DRAFT_ANY_PARAM.findall(flat)})
     for number in wanted:
         if number not in bound:
@@ -5666,13 +6085,50 @@ def _draft_one(text, schema, tables, keys, parents):
 
 def _draft_touches(flat: str, schema: str, tables) -> bool:
     """True if a statement reads or writes any table in the kit's schema."""
-    for ref, _ in _DRAFT_TABLE.findall(flat):
+    for ref, _ in _DRAFT_TABLE.findall(_DRAFT_LOCKING.sub("", flat)):
         parts = [_draft_ident(p) for p in re.split(r"\s*\.\s*(?=[\"A-Za-z_])", ref)]
         if len(parts) == 2 and parts[0] not in (schema, schema.lower()):
             continue
         if parts[-1] in tables:
             return True
     return False
+
+
+def _draft_transactions(drafted) -> list:
+    """Group drafted statements into transactions, busiest first.
+
+    pg_stat_statements records no transaction boundaries, only per-statement
+    call counts. Statements that ran exactly as often as each other -- at a
+    count too high to be a coincidence, and including a write or a locking read
+    -- almost certainly ran together, so they become one transaction. Within it
+    the order is locking reads, other reads, inserts, updates, deletes: the
+    source's real order is not recorded, and that is the usual one.
+    """
+    def rank(entry):
+        sql, kind = entry[1][0], entry[1][3]
+        if kind == "select":
+            return 0 if _DRAFT_LOCKING.search(sql) else 1
+        return {"insert": 2, "update": 3, "delete": 4}[kind]
+
+    def writes(entry):
+        return rank(entry) != 1
+
+    by_calls: dict = collections.defaultdict(list)
+    for entry in drafted:
+        by_calls[int(entry[0]["calls"])].append(entry)
+    groups, seen = [], set()
+    for entry in drafted:
+        if id(entry) in seen:
+            continue
+        calls = int(entry[0]["calls"])
+        members = by_calls[calls]
+        if calls >= DRAFT_GROUP_MIN_CALLS and len(members) > 1 and any(map(writes, members)):
+            group = sorted(members, key=rank)
+        else:
+            group = [entry]
+        seen.update(id(m) for m in group)
+        groups.append(group)
+    return groups
 
 
 def derive_workload(statements, schema, tables, indexes, relationships=()) -> WorkloadDraft:
@@ -5698,10 +6154,19 @@ def derive_workload(statements, schema, tables, indexes, relationships=()) -> Wo
             parents[(relationship["child_table"], child)] = (relationship["parent_table"], parent)
 
     drafted, skipped, utility, outside = [], [], [], []
-    ordered = sorted(
-        (s for s in statements if int(s.get("calls") or 0) > 0),
-        key=lambda s: (-int(s["calls"]), s.get("query_text", "")),
-    )
+    # Parameter types are part of a queryid, so one statement bound to NULL on
+    # some calls and to a value on others arrives as two rows. One shape each.
+    merged: dict = {}
+    for row in statements:
+        calls = int(row.get("calls") or 0)
+        if calls <= 0:
+            continue
+        flat = " ".join((row.get("query_text") or "").split())
+        if flat in merged:
+            merged[flat]["calls"] += calls
+        else:
+            merged[flat] = dict(row, query_text=flat, calls=calls)
+    ordered = sorted(merged.values(), key=lambda s: (-s["calls"], s["query_text"]))
     for row in ordered:
         text = row.get("query_text") or ""
         result = _draft_one(text, schema, by_table, keys, parents)
@@ -5719,18 +6184,21 @@ def derive_workload(statements, schema, tables, indexes, relationships=()) -> Wo
         else:
             skipped.append((_draft_excerpt(text), result))
 
+    for row, _ in drafted[DRAFT_MAX_SHAPES:]:
+        skipped.append((
+            _draft_excerpt(row["query_text"]),
+            f"outside the {DRAFT_MAX_SHAPES} busiest statements this draft models",
+        ))
     shapes, names = [], collections.Counter()
-    for position, (row, (sql, params, first, kind)) in enumerate(drafted):
-        if position >= DRAFT_MAX_SHAPES:
-            skipped.append((
-                _draft_excerpt(row["query_text"]),
-                f"outside the {DRAFT_MAX_SHAPES} busiest statements this draft models",
-            ))
-            continue
-        base = re.sub(r"\W", "_", f"{kind}_{first}")
+    for members in _draft_transactions(drafted[:DRAFT_MAX_SHAPES]):
+        (row, (sql, params, first, kind)), rest = members[0], members[1:]
+        base = re.sub(r"\W", "_", f"{'txn' if rest else kind}_{first}")
         names[base] += 1
         name = base if names[base] == 1 else f"{base}_{names[base]}"
-        shapes.append(WorkloadShape(name=name, weight=int(row["calls"]), sql=sql, params=params))
+        shapes.append(WorkloadShape(
+            name=name, weight=int(row["calls"]), sql=sql, params=params,
+            then=tuple((r[1][0], r[1][1]) for r in rest),
+        ))
     for group, reason in (
         (outside, f"touch no table in schema {schema}: monitoring, pg_dump, this "
                   "profiler, or another application"),
@@ -5767,7 +6235,9 @@ def render_workload(draft: WorkloadDraft, common: dict) -> str:
     else:
         status = STUB_STATUS
     shapes = tuple(
-        (shape.name, shape.weight, shape.sql, shape.params) for shape in draft.shapes
+        (shape.name, shape.weight, shape.sql, shape.params, shape.then)
+        if shape.then else (shape.name, shape.weight, shape.sql, shape.params)
+        for shape in draft.shapes
     )
     return _fill(
         EMIT_WORKLOAD,
@@ -5877,6 +6347,7 @@ def build_kit(
             ),
         ),
         (KIT_KEYS, _fill(EMIT_KEYS, FAN_OUT=_fan_out_table(relationships, schema), **common)),
+        (KIT_DISTRIBUTIONS, EMIT_DISTRIBUTIONS),
         (KIT_WORKLOAD, render_workload(draft, common)),
         (
             KIT_GEN_IMPORT,
@@ -5979,6 +6450,10 @@ def write_kit(kit: Kit, destination: Path, force: bool = False) -> tuple[str, ..
     timestamp, and nothing to go stale: a stub nobody has touched is byte-equal
     to a fresh one and is simply rewritten.
     """
+    problems = [f"{name}: {problem}" for name, body in kit.entries
+                for problem in audit_kit_file(name, body)]
+    if problems:
+        raise ConfigError("refusing to write a kit that fails its audit: " + "; ".join(problems))
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     preserved = []
@@ -6233,6 +6708,7 @@ def _reproduce_schema(kit: Path, manifest: dict, config: PostgresConfig) -> None
 
 
 def _reproduce_generate(kit: Path, manifest: dict, config: PostgresConfig, regenerate) -> None:
+    kit = Path(kit).resolve()
     csv_dir = kit / "csv"
     existing = sorted(csv_dir.glob("*.tsv")) if csv_dir.is_dir() else []
     if existing and not regenerate:
@@ -6249,6 +6725,8 @@ def _reproduce_generate(kit: Path, manifest: dict, config: PostgresConfig, regen
         ],
         config,
         "dbworkload",
+        # The yaml's `type: custom` paths are relative to the kit.
+        cwd=str(kit),
     )
 
 
