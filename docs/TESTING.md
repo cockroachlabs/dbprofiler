@@ -7,6 +7,7 @@ Three suites, in increasing order of what they need from you.
 | Safety audit | `python3 dbprofiler.py --check-safety` | nothing |
 | Unit | `python3 -m unittest -v` | nothing |
 | Integration | `python3 -m unittest integration_test -v` | a local PostgreSQL 16 |
+| Reproduction | `python3 -m unittest integration_test.TestReproduceIntoCockroachDB -v` | a local CockroachDB, `dbworkload`, `psql` |
 
 The first two open no sockets and start no containers. Run both before every commit.
 CI runs all three, on every pull request and every push to `main`.
@@ -173,3 +174,29 @@ published deliberately, so plant one and prove it arrives *intact*: that catches
 collector that silently drops a column or an encoder that mangles a separator, which an
 assertion of absence would not. A credential has no route into a bundle at all, so for
 those the assertion stays negative.
+
+## Reproduction tests
+
+The other half of the tool: `reproduce` driving a kit into a real CockroachDB. The suite
+writes a synthetic bundle — two tables and a handful of `pg_stat_statements` rows — runs
+the shipped script's `reproduce --bundle ... --run` against a uniquely named
+`dbprofiler_it_` database, checks every table loaded and every drafted transaction shape
+ran, runs the kit's own `reproduce.sh --start-at run`, confirms a stub workload is refused,
+and drops the database.
+
+Skipped unless `DBPROFILER_CRDB_TEST_URL` is set. It needs `dbworkload` (with its
+`postgres` extra) and `psql` on `PATH`.
+
+```bash
+DBPROFILER_TEST_CRDB_PORT=26257 \
+    docker compose -f docker-compose.cockroach-test.yml up -d --wait
+
+DBPROFILER_CRDB_TEST_URL='postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable' \
+    python3 -m unittest integration_test.TestReproduceIntoCockroachDB -v
+
+docker compose -f docker-compose.cockroach-test.yml down -v
+```
+
+The server is insecure, in memory and on loopback, so there is no credential to keep out
+of `.env.test.local`. CI runs this as the `reproduce` job, with the same guard as the
+integration job: it fails if the suite would skip.

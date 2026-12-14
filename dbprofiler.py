@@ -50,8 +50,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import contextlib
 import csv
+import dataclasses
 import datetime
 import hashlib
 import io
@@ -59,6 +61,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -3581,6 +3584,40 @@ def read_bundle_profile(path: Path) -> dict:
     return profile
 
 
+def read_bundle_statements(path: Path) -> list:
+    """Return the statement counters a bundle carries, or [] if it has none.
+
+    The one place generate reads past profile.json. The statement text exists
+    only in observations/pg_stat_statements.csv -- the contract normalizes the
+    catalog, not the workload -- and the draft workload has nothing else to be
+    transcribed from. It is verified against the manifest exactly as the profile
+    is, and a bundle collected without pg_stat_statements simply has no entry.
+    """
+    manifest = json.loads(_bundle_entry(path, BUNDLE_MANIFEST))
+    listed = [
+        entry for entry in manifest.get("payloads", ())
+        if entry.get("path") == OBSERVATION_STATEMENTS
+    ]
+    if not listed:
+        return []
+    raw = _bundle_entry(path, OBSERVATION_STATEMENTS)
+    if hashlib.sha256(raw).hexdigest() != listed[0].get("sha256"):
+        raise BundleError(
+            f"{OBSERVATION_STATEMENTS} does not match its manifest checksum; "
+            "the bundle is corrupt or was modified after publication"
+        )
+    rows = []
+    for row in csv.DictReader(io.StringIO(raw.decode("utf-8"))):
+        try:
+            calls = int(float(row.get("calls") or 0))
+            total = float(row.get("total_exec_time") or 0.0)
+        except ValueError:
+            continue
+        rows.append({"query_text": row.get("query_text") or "", "calls": calls,
+                     "total_exec_time": total})
+    return rows
+
+
 def target_dsn(url: str) -> tuple[str, bool]:
     """Validate a target URL and strip anything secret from it.
 
@@ -4096,7 +4133,7 @@ class Keys:
 EMIT_WORKLOAD = '''\
 """Workload for the reproduction database, plus its bootstrap and finalize steps.
 
-    THIS FILE IS A STUB. TODO: implement the three sections marked below.
+    @@STATUS_DOC@@
 
     python3 workload.py bootstrap <dsn>    # reference rows the load depends on
     python3 workload.py finalize <dsn>     # derived rows and fixups
@@ -4114,18 +4151,19 @@ What goes here
    real value is an empty string arrives as NULL; if the schema distinguishes
    the two, correct it here. Keep each statement's transaction small.
 
-3. The workload itself -- one method per transaction shape, weighted. The
-   bundle's observations/pg_stat_statements.csv is the source: it carries the
-   statement text, the call count and the total execution time for every shape
-   the source actually ran. Transcribe the shapes that matter, and weight them
-   by call count rather than by guess. Note which ones you chose not to model
-   and why.
+3. The workload itself -- SHAPES below, one entry per transaction shape,
+   weighted by the call counts in the bundle's
+   observations/pg_stat_statements.csv. generate drafts every shape whose
+   placeholders it can tie to a column and lists the rest in NOT_MODELED with
+   the reason. Review both: keep the shapes that matter, transcribe the ones it
+   could not bind, and note which ones you chose not to model and why.
 
 Addressing the generated rows
 -----------------------------
-If keys.py gives the data a key space that is a pure function of (sub-seed, row
-ordinal), reuse it here so a read can name a row instead of hunting for one.
-PROCS must match the -x the data was generated with.
+A drafted shape binds each placeholder to a sample of the rows already in the
+target, so reads find rows. If keys.py gives the data a key space that is a
+pure function of (sub-seed, row ordinal), reuse it instead so a read can name a
+row without sampling. PROCS must match the -x the data was generated with.
 """
 
 from __future__ import annotations
@@ -4133,11 +4171,36 @@ from __future__ import annotations
 import argparse
 import random
 import sys
+import uuid
 
 SCHEMA = "@@SCHEMA@@"
 
 # Must equal the -x the data was generated with.
 PROCS = @@PROCS@@
+
+# reproduce.sh and `dbprofiler reproduce` refuse to run the workload while this
+# is True. Set it to False once loop() does real work.
+WORKLOAD_IS_STUB = @@IS_STUB@@
+
+# Rows each worker samples per bound column when it starts.
+SAMPLE_ROWS = @@SAMPLE_ROWS@@
+
+# One entry per transaction shape: (name, weight, sql, params). weight is the
+# source's call count, sql uses %(pN)s placeholders, and each param is
+# (placeholder, kind, detail):
+#   sample  (table, column)  a value drawn from rows already in the target
+#   const   value            a fixed value, for LIMIT and OFFSET
+#   uuid / int / text        a fresh value, for a key an INSERT must not repeat
+#                            (detail is the bit width for int)
+SHAPES: tuple = @@SHAPES@@
+
+# NOT MODELED -- statements the source ran that SHAPES leaves out, busiest
+# first, as (statement, reason).
+NOT_MODELED: tuple = @@NOT_MODELED@@
+
+
+def _quote(name):
+    return '"' + name.replace('"', '""') + '"'
 
 
 class Workload:
@@ -4151,15 +4214,59 @@ class Workload:
         # server-side default, not in a SET issued here.
         self.id = id
         self.rng = random.Random(id)
+        self.pools = {}
+        wanted = sorted({
+            tuple(detail)
+            for _, _, _, params in SHAPES
+            for _, kind, detail in params
+            if kind == "sample"
+        })
+        with conn.cursor() as cur:
+            for table, column in wanted:
+                cur.execute(
+                    "SELECT %s FROM %s.%s WHERE %s IS NOT NULL LIMIT %d"
+                    % (_quote(column), _quote(SCHEMA), _quote(table), _quote(column),
+                       SAMPLE_ROWS)
+                )
+                self.pools[(table, column)] = [row[0] for row in cur.fetchall()]
+        self.transactions = [self._transaction(*shape) for shape in SHAPES]
+        self.weights = [shape[1] for shape in SHAPES]
 
     def loop(self):
-        # TODO: return the transaction functions, repeated in proportion to the
-        # call counts in observations/pg_stat_statements.csv.
-        return [self.todo_transaction]
+        # dbworkload calls this every cycle, so one weighted pick per cycle
+        # reproduces the call-count mix exactly over a run.
+        if not self.transactions:
+            return [self.todo_transaction]
+        return self.rng.choices(self.transactions, weights=self.weights)
 
     def todo_transaction(self, conn):
         """TODO: replace with a transcribed transaction shape."""
         raise NotImplementedError("workload.py is a stub; implement loop()")
+
+    def _value(self, kind, detail):
+        if kind == "sample":
+            pool = self.pools.get(tuple(detail))
+            return self.rng.choice(pool) if pool else None
+        if kind == "const":
+            return detail
+        if kind == "uuid":
+            return uuid.UUID(int=self.rng.getrandbits(128), version=4)
+        if kind == "int":
+            return self.rng.randrange(1 << (detail - 1), 1 << detail)
+        if kind == "text":
+            return uuid.UUID(int=self.rng.getrandbits(128), version=4).hex
+        raise ValueError("unknown parameter kind %r" % kind)
+
+    def _transaction(self, name, weight, sql, params):
+        def transaction(conn):
+            values = {p: self._value(kind, detail) for p, kind, detail in params}
+            with conn.cursor() as cur:
+                cur.execute(sql, values)
+                if getattr(cur, "description", None):
+                    cur.fetchall()
+
+        transaction.__name__ = name
+        return transaction
 
 
 # TODO: reference rows the load's foreign keys depend on. (label, statement, rows)
@@ -4629,7 +4736,27 @@ step_refresh() {
 
 step_run() {
   say "Run"
-  info "$CONCURRENCY workers, ${DURATION}s, ${DELAY_STATS}s excluded from stats"
+  # A stub workload raises on every transaction, and dbworkload carries on: it
+  # logs the error, sleeps, retries, and exits 0 having done nothing. So the
+  # stub is refused here, and a run that completes nothing is a failure.
+  if grep -Eq '^WORKLOAD_IS_STUB[[:space:]]*=[[:space:]]*True' "$KIT/workload.py" ||
+     { ! grep -Eq '^WORKLOAD_IS_STUB' "$KIT/workload.py" &&
+       grep -q 'THIS FILE IS A STUB' "$KIT/workload.py"; }; then
+    echo "$KIT/workload.py is still a stub (WORKLOAD_IS_STUB = True)," >&2
+    echo "so a run would do nothing." >&2
+    echo "Implement loop() and set the flag to False, or regenerate the kit from a bundle" >&2
+    echo "that carries pg_stat_statements to get a drafted workload." >&2
+    exit 1
+  fi
+
+  # Stats from a run shorter than its warmup would be empty, and an empty
+  # report reads as a run that did nothing.
+  local delay="$DELAY_STATS"
+  (( delay < DURATION )) || delay=0
+
+  info "$CONCURRENCY workers, ${DURATION}s, ${delay}s excluded from stats"
+  local log
+  log="$(mktemp)"
   dbworkload run \\
     -w "$KIT/workload.py" \\
     --uri "$DSN" \\
@@ -4637,10 +4764,29 @@ step_run() {
     -c "$CONCURRENCY" \\
     -d "$DURATION" \\
     -r "$RAMP" \\
-    --delay-stats "$DELAY_STATS" \\
+    --delay-stats "$delay" \\
     -a "$APP_NAME" \\
     -s \\
-    --args "$WORKLOAD_ARGS"
+    --args "$WORKLOAD_ARGS" 2>&1 | tee "$log"
+
+  # tot_ops is the second number after the label on the last __cycle__ row. A
+  # worker whose every transaction fails never finishes a cycle, so there is no
+  # such row at all.
+  local total
+  total="$(awk '/__cycle__/ {
+      sub(/.*__cycle__/, ""); n = 0
+      while (match($0, /[0-9][0-9,]*/)) {
+        n++; v = substr($0, RSTART, RLENGTH); $0 = substr($0, RSTART + RLENGTH)
+        if (n == 2) { gsub(/,/, "", v); t = v }
+      }
+    } END { print t + 0 }' "$log")"
+  rm -f "$log"
+  if (( total == 0 )); then
+    echo "the workload ran but completed no transaction; every one failed" >&2
+    echo "(see the errors above)" >&2
+    exit 1
+  fi
+  info "$total transactions completed"
 }
 
 ###############################################################################
@@ -4671,7 +4817,7 @@ was read out of that bundle.
 | `@@YAML@@` | the generation definition. Output, not source -- see `gen_yaml.py` |
 | `gen_yaml.py` | rebuilds the definition from the bundle |
 | `keys.py` | **stub.** Custom generators for keys that span tables |
-| `workload.py` | **stub.** Workload, plus bootstrap and finalize |
+| `workload.py` | @@WORKLOAD_STATUS@@ Workload, plus bootstrap and finalize |
 | `gen_import.py` | emits `IMPORT INTO`, in foreign-key order |
 | `reproduce.sh` | driver: schema, bootstrap, generate, load, finalize, validate, refresh, run |
 
@@ -4682,10 +4828,13 @@ export DSN='postgresql://host:26257/reproduction'
 export PGUSER=someone
 read -rs PGPASSWORD && export PGPASSWORD
 
-./reproduce.sh --schema-file /path/to/schema.sql --stop-after load
+./reproduce.sh --stop-after load        # build the dataset
+./reproduce.sh --start-at run           # then run the workload against it
 ```
 
-`--start-at` and `--stop-after` make each step independently re-runnable.
+`--start-at` and `--stop-after` make each step independently re-runnable. The
+run step refuses a `workload.py` whose `WORKLOAD_IS_STUB` is still `True`, and
+fails a run that completes no transaction.
 
 ## What was derived
 
@@ -4731,10 +4880,7 @@ here is worse than an obvious gap.
    synthetic values of the same shape, width and cardinality, and the bundle's
    own documentation warns that these values came from the source.
 
-3. **TODO: the workload** (`workload.py`). The bundle's
-   `observations/pg_stat_statements.csv` carries the statement text, call count
-   and execution time for every shape the source ran. Transcribe the ones that
-   matter and weight them by call count.
+@@WORKLOAD_TODO@@
 
 @@FLAGGED@@
 
@@ -5236,6 +5382,432 @@ def _flagged_section(tables, indexes) -> str:
     return "\n".join(parts)
 
 
+# ------------------------------------------------------------ workload draft ---
+# pg_stat_statements records every statement shape the source ran, with its call
+# count, and normalizes literals to $n placeholders. A shape whose placeholders
+# can each be tied to a column -- `col = $1`, `col IN ($2, $3)`, a position in an
+# INSERT's column list -- can run against the reproduction with values sampled
+# from the rows already loaded there, so a read finds rows and a write lands on
+# real keys. Anything that cannot be bound that way is reported by name, with a
+# reason, rather than guessed at: the draft is a starting point a person
+# reviews, and a list of what it left out is the most useful part of that.
+
+# Shapes in a draft, busiest first. Past this the long tail is listed, not drafted.
+DRAFT_MAX_SHAPES = 25
+
+# Rows each worker samples per bound column when the workload starts. No ORDER
+# BY: a random sample would sort the whole table, and the first rows of an index
+# are a cheap, adequate pool for a draft.
+DRAFT_SAMPLE_ROWS = 1000
+
+# Characters of statement text quoted when a shape is listed as not modeled.
+DRAFT_EXCERPT_CHARS = 160
+
+# The value a LIMIT or OFFSET placeholder runs with.
+DRAFT_CONSTANTS = {"limit": 10, "offset": 0, "fetch": 10}
+
+_DRAFT_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_DRAFT_CAST = r"(?:\s*::\s*[A-Za-z_][\w]*(?:\s*\([\d\s,]*\))?(?:\[\])?)*"
+_DRAFT_PARAM = rf"\$(\d+){_DRAFT_CAST}"
+_DRAFT_COLUMN = rf"(?:({_DRAFT_IDENT})\s*\.\s*)?({_DRAFT_IDENT})"
+_DRAFT_OP = r"(?:=|<>|!=|<=|>=|<|>|(?:not\s+)?i?like)"
+
+_DRAFT_KIND = re.compile(r"^\s*(select|insert|update|delete)\b", re.IGNORECASE)
+_DRAFT_TABLE = re.compile(
+    rf"\b(?:from|join|into|update)\s+(?:only\s+)?"
+    rf"({_DRAFT_IDENT}(?:\s*\.\s*{_DRAFT_IDENT})?)"
+    rf"(?:\s+(?:as\s+)?({_DRAFT_IDENT}))?",
+    re.IGNORECASE,
+)
+_DRAFT_COLUMN_OP_PARAM = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s*{_DRAFT_OP}\s*{_DRAFT_PARAM}", re.IGNORECASE
+)
+_DRAFT_PARAM_OP_COLUMN = re.compile(
+    rf"{_DRAFT_PARAM}\s*{_DRAFT_OP}\s*{_DRAFT_COLUMN}(?![\w(])", re.IGNORECASE
+)
+_DRAFT_COLUMN_ARITH_PARAM = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s*[-+*/]\s*{_DRAFT_PARAM}", re.IGNORECASE
+)
+_DRAFT_PARAM_ARITH_COLUMN = re.compile(
+    rf"{_DRAFT_PARAM}\s*[-+*/]\s*{_DRAFT_COLUMN}(?![\w(])", re.IGNORECASE
+)
+_DRAFT_BETWEEN = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s+(?:not\s+)?between\s+{_DRAFT_PARAM}\s+and\s+{_DRAFT_PARAM}",
+    re.IGNORECASE,
+)
+_DRAFT_IN_LIST = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s+(?:not\s+)?in\s*\(((?:\s*{_DRAFT_PARAM}\s*,?)+)\)",
+    re.IGNORECASE,
+)
+_DRAFT_CONSTANT = re.compile(
+    rf"\b(limit|offset|fetch\s+(?:first|next))\s+{_DRAFT_PARAM}", re.IGNORECASE
+)
+_DRAFT_INSERT = re.compile(
+    rf"^\s*insert\s+into\s+{_DRAFT_IDENT}(?:\s*\.\s*{_DRAFT_IDENT})?\s*\(([^)]*)\)\s*"
+    rf"values\s*(.+?)(?:\s+on\s+conflict\b.*|\s+returning\b.*)?$",
+    re.IGNORECASE | re.DOTALL,
+)
+_DRAFT_ANY_PARAM = re.compile(r"\$(\d+)")
+_DRAFT_KEYWORDS = frozenset({
+    "where", "join", "inner", "left", "right", "full", "cross", "natural", "on",
+    "using", "set", "values", "order", "group", "having", "limit", "offset",
+    "fetch", "returning", "union", "except", "intersect", "for", "window", "as",
+    "lateral", "default", "select", "into", "from", "outer",
+})
+
+_INTEGER_BITS = {
+    "smallint": 15, "int2": 15, "integer": 31, "int": 31, "int4": 31,
+    "bigint": 63, "int8": 63,
+}
+_TEXT_TYPES = ("text", "character varying", "varchar", "character", "char", "string")
+
+
+@dataclass(frozen=True)
+class WorkloadShape:
+    """One transaction shape: a statement, its weight, and how to bind it.
+
+    params holds one (placeholder, kind, detail) per placeholder:
+    ("sample", (table, column)) draws from rows in the target, ("const", value)
+    is fixed, and ("uuid" | "int" | "text", detail) mints a value an INSERT must
+    not repeat -- detail is the bit width for "int".
+    """
+
+    name: str
+    weight: int
+    sql: str
+    params: tuple
+
+
+@dataclass(frozen=True)
+class WorkloadDraft:
+    shapes: tuple
+    skipped: tuple  # (excerpt, reason)
+
+
+def _draft_ident(text: str) -> str:
+    text = text.strip()
+    if text.startswith('"') and text.endswith('"'):
+        return text[1:-1].replace('""', '"')
+    return text.lower()
+
+
+def _draft_excerpt(text: str) -> str:
+    """A short quotation of a statement that is safe to write into a kit file.
+
+    Kit files may never carry a COUNT or a credentialed URL, and a statement
+    that held one is exactly the kind that gets listed as not modeled, so the
+    text of those is withheld rather than quoted.
+    """
+    flat = " ".join(text.split())
+    if CREDENTIALED_URL.search(flat) or "COUNT(" in flat.upper().replace(" (", "("):
+        return "(statement text withheld)"
+    if len(flat) > DRAFT_EXCERPT_CHARS:
+        flat = flat[: DRAFT_EXCERPT_CHARS - 3] + "..."
+    return flat
+
+
+def _draft_mint(column: dict):
+    """How an INSERT gets a fresh value for a key column, or None to sample."""
+    data_type = str(column.get("data_type", "")).lower()
+    if data_type == "uuid":
+        return ("uuid", None)
+    if data_type in _INTEGER_BITS:
+        return ("int", _INTEGER_BITS[data_type])
+    if data_type.startswith(_TEXT_TYPES):
+        return ("text", None)
+    return None
+
+
+def _draft_values_rows(text: str) -> list:
+    """Split a VALUES list into rows, and each row into its top-level items.
+
+    Depth-aware, because a row routinely holds a call -- now(),
+    jsonb_build_object($3, $4) -- and the commas inside it are not the row's.
+    Quoted text is skipped so a comma or parenthesis in a literal is inert.
+    """
+    rows, items, current, depth, quoted = [], [], [], 0, False
+    for char in text:
+        if quoted:
+            current.append(char)
+            quoted = char != "'"
+            continue
+        if char == "'":
+            quoted = True
+            current.append(char)
+        elif char == "(":
+            depth += 1
+            if depth > 1:
+                current.append(char)
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                items.append("".join(current))
+                rows.append(items)
+                items, current = [], []
+            elif depth > 0:
+                current.append(char)
+        elif char == "," and depth == 1:
+            items.append("".join(current))
+            current = []
+        elif depth >= 1:
+            current.append(char)
+    return rows
+
+
+def _draft_one(text, schema, tables, keys, parents):
+    """Return (sql, params, first table, kind) or a reason string."""
+    flat = " ".join(text.split())
+    if not flat:
+        return "empty statement"
+    if flat.lower().startswith("with "):
+        return "a WITH query; transcribe it by hand"
+    match = _DRAFT_KIND.match(flat)
+    if not match:
+        return "not a SELECT, INSERT, UPDATE or DELETE"
+    kind = match.group(1).lower()
+    if "COUNT(" in flat.upper().replace(" (", "("):
+        return "contains a COUNT, which a kit file may not carry"
+    if CREDENTIALED_URL.search(flat):
+        return "carries a connection URL with credentials"
+
+    aliases = {}
+    first = None
+    for ref, alias in _DRAFT_TABLE.findall(flat):
+        parts = [_draft_ident(p) for p in re.split(r"\s*\.\s*(?=[\"A-Za-z_])", ref)]
+        if len(parts) == 2 and parts[0] != schema.lower() and parts[0] != schema:
+            return f"reads {'.'.join(parts)}, outside schema {schema}"
+        name = parts[-1]
+        if name not in tables:
+            return f"reads {name}, which is not a table in schema {schema}"
+        first = first or name
+        aliases[name] = name
+        if alias and _draft_ident(alias) not in _DRAFT_KEYWORDS:
+            aliases[_draft_ident(alias)] = name
+    if first is None:
+        return f"reads no table in schema {schema}"
+
+    def resolve(qualifier, column):
+        column = _draft_ident(column)
+        if qualifier:
+            table = aliases.get(_draft_ident(qualifier))
+            return (table, column) if table and column in tables[table] else None
+        owners = [t for t in dict.fromkeys(aliases.values()) if column in tables[t]]
+        return (owners[0], column) if len(owners) == 1 else None
+
+    bound = {}
+
+    def bind(number, value):
+        bound.setdefault(int(number), value)
+
+    if kind == "insert":
+        insert = _DRAFT_INSERT.match(flat)
+        if insert:
+            columns = [_draft_ident(c) for c in insert.group(1).split(",")]
+            for row in _draft_values_rows(insert.group(2)):
+                for column, item in zip(columns, row):
+                    param = re.fullmatch(rf"\s*{_DRAFT_PARAM}\s*", item)
+                    if not param or column not in tables[first]:
+                        continue
+                    # A foreign key points at a row that exists, even when it is
+                    # also unique (one payment per order); only a key that
+                    # references nothing is minted.
+                    mint = None
+                    if (first, column) not in parents and column in keys[first]:
+                        mint = _draft_mint(tables[first][column])
+                    if mint:
+                        bind(param.group(1), mint)
+                    else:
+                        source = parents.get((first, column), (first, column))
+                        bind(param.group(1), ("sample", source))
+
+    for word, number in _DRAFT_CONSTANT.findall(flat):
+        bind(number, ("const", DRAFT_CONSTANTS[word.split()[0].lower()]))
+    for qualifier, column, low, high in _DRAFT_BETWEEN.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(low, ("sample", target))
+            bind(high, ("sample", target))
+    for qualifier, column, items, _ in _DRAFT_IN_LIST.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            for number in _DRAFT_ANY_PARAM.findall(items):
+                bind(number, ("sample", target))
+    for qualifier, column, number in _DRAFT_COLUMN_OP_PARAM.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+    for number, qualifier, column in _DRAFT_PARAM_OP_COLUMN.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+    # `reserved = reserved + $1`: a value of the column's own scale is a
+    # reasonable operand, and far better than leaving the statement out.
+    for qualifier, column, number in _DRAFT_COLUMN_ARITH_PARAM.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+    for number, qualifier, column in _DRAFT_PARAM_ARITH_COLUMN.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+
+    wanted = sorted({int(n) for n in _DRAFT_ANY_PARAM.findall(flat)})
+    for number in wanted:
+        if number not in bound:
+            return f"could not tell which column ${number} binds"
+
+    sql = flat
+    if wanted:
+        sql = sql.replace("%", "%%")
+        sql = _DRAFT_ANY_PARAM.sub(lambda m: f"%(p{m.group(1)})s", sql)
+    params = tuple((f"p{n}", bound[n][0], bound[n][1]) for n in wanted)
+    return sql, params, first, kind
+
+
+def _draft_touches(flat: str, schema: str, tables) -> bool:
+    """True if a statement reads or writes any table in the kit's schema."""
+    for ref, _ in _DRAFT_TABLE.findall(flat):
+        parts = [_draft_ident(p) for p in re.split(r"\s*\.\s*(?=[\"A-Za-z_])", ref)]
+        if len(parts) == 2 and parts[0] not in (schema, schema.lower()):
+            continue
+        if parts[-1] in tables:
+            return True
+    return False
+
+
+def derive_workload(statements, schema, tables, indexes, relationships=()) -> WorkloadDraft:
+    """Turn pg_stat_statements rows into the shapes a draft workload can run.
+
+    Opens nothing and runs nothing: it reads statement text and the profile.
+    """
+    by_table = {t["name"]: {c["name"]: c for c in t.get("columns", ())} for t in tables}
+    keys = {name: set() for name in by_table}
+    for index in indexes:
+        if (index.get("is_primary") or index.get("is_unique")) and index.get("table") in keys:
+            keys[index["table"]].update(
+                c["name"] for c in index.get("columns", ()) if c.get("is_key", True) and c["name"]
+            )
+    parents = {}
+    for relationship in relationships or ():
+        if schema not in (relationship.get("child_schema"), relationship.get("parent_schema")):
+            continue
+        if relationship.get("child_schema") != relationship.get("parent_schema"):
+            continue
+        for child, parent in zip(relationship.get("child_columns") or (),
+                                 relationship.get("parent_columns") or ()):
+            parents[(relationship["child_table"], child)] = (relationship["parent_table"], parent)
+
+    drafted, skipped, utility, outside = [], [], [], []
+    ordered = sorted(
+        (s for s in statements if int(s.get("calls") or 0) > 0),
+        key=lambda s: (-int(s["calls"]), s.get("query_text", "")),
+    )
+    for row in ordered:
+        text = row.get("query_text") or ""
+        result = _draft_one(text, schema, by_table, keys, parents)
+        if not isinstance(result, str):
+            drafted.append((row, result))
+            continue
+        # Catalog reads by monitoring, pg_dump and this profiler, and transaction
+        # control, are counted rather than listed: one line each, so the gaps in
+        # the application's own statements are not buried under them.
+        flat = " ".join(text.split())
+        if not flat.lower().startswith("with ") and not _DRAFT_KIND.match(flat):
+            utility.append(row)
+        elif not _draft_touches(flat, schema, by_table):
+            outside.append(row)
+        else:
+            skipped.append((_draft_excerpt(text), result))
+
+    shapes, names = [], collections.Counter()
+    for position, (row, (sql, params, first, kind)) in enumerate(drafted):
+        if position >= DRAFT_MAX_SHAPES:
+            skipped.append((
+                _draft_excerpt(row["query_text"]),
+                f"outside the {DRAFT_MAX_SHAPES} busiest statements this draft models",
+            ))
+            continue
+        base = re.sub(r"\W", "_", f"{kind}_{first}")
+        names[base] += 1
+        name = base if names[base] == 1 else f"{base}_{names[base]}"
+        shapes.append(WorkloadShape(name=name, weight=int(row["calls"]), sql=sql, params=params))
+    for group, reason in (
+        (outside, f"touch no table in schema {schema}: monitoring, pg_dump, this "
+                  "profiler, or another application"),
+        (utility, "not a SELECT, INSERT, UPDATE or DELETE: transaction control, SET, "
+                  "LOCK and maintenance"),
+    ):
+        if group:
+            calls = sum(int(r["calls"]) for r in group)
+            skipped.append((f"{len(group)} statement(s), {calls:,} calls", reason))
+    return WorkloadDraft(shapes=tuple(shapes), skipped=tuple(skipped))
+
+
+
+STUB_STATUS = "THIS FILE IS A STUB. TODO: implement the three sections marked below."
+
+
+def _workload_literal(values) -> str:
+    """A Python tuple literal, one element per line, that _fill can embed."""
+    if not values:
+        return "()"
+    return "(\n" + "".join(f"    {value!r},\n" for value in values) + ")"
+
+
+def render_workload(draft: WorkloadDraft, common: dict) -> str:
+    """workload.py: a runnable draft when shapes were derived, a stub otherwise."""
+    if draft.shapes:
+        status = (
+            "THIS FILE IS A GENERATED DRAFT of the workload, transcribed from the\n"
+            "    bundle's observations/pg_stat_statements.csv: "
+            f"{len(draft.shapes)} statement shape(s),\n"
+            "    weighted by call count. Review it before trusting it -- NOT_MODELED lists\n"
+            "    what it leaves out. TODO: BOOTSTRAP and FINALIZE are still yours."
+        )
+    else:
+        status = STUB_STATUS
+    shapes = tuple(
+        (shape.name, shape.weight, shape.sql, shape.params) for shape in draft.shapes
+    )
+    return _fill(
+        EMIT_WORKLOAD,
+        STATUS_DOC=status,
+        IS_STUB="False" if draft.shapes else "True",
+        SAMPLE_ROWS=str(DRAFT_SAMPLE_ROWS),
+        SHAPES=_workload_literal(shapes),
+        NOT_MODELED=_workload_literal(draft.skipped),
+        **common,
+    )
+
+
+def _workload_readme(draft: WorkloadDraft, had_statements: bool) -> tuple[str, str]:
+    """(file-table status, TODO paragraph) for the workload in the kit README."""
+    if draft.shapes:
+        lines = [
+            "3. **TODO: review the drafted workload** (`workload.py`). "
+            f"{len(draft.shapes)} statement shape(s) were transcribed from the bundle's",
+            "   `observations/pg_stat_statements.csv`, weighted by call count, with each",
+            "   placeholder bound to a sample of the rows in the target. Check the mix is",
+            "   the one that matters before reading anything into a run.",
+        ]
+        if draft.skipped:
+            lines += ["", "   Not modeled -- transcribe these by hand if they matter:", ""]
+            lines += [f"   - {reason}: `{excerpt}`" for excerpt, reason in draft.skipped]
+        return "**draft.**", "\n".join(lines)
+    reason = (
+        "None of the statements it recorded could be bound to columns, so nothing was "
+        "drafted."
+        if had_statements
+        else "This bundle carries no statements, so nothing was drafted."
+    )
+    return "**stub.**", (
+        "3. **TODO: the workload** (`workload.py`). The bundle's\n"
+        "   `observations/pg_stat_statements.csv` carries the statement text, call count\n"
+        "   and execution time for every shape the source ran. Transcribe the ones that\n"
+        f"   matter and weight them by call count. {reason}"
+    )
+
+
 def build_kit(
     profile: dict,
     scale: int = 1,
@@ -5245,6 +5817,7 @@ def build_kit(
     output: str = ".",
     dbprofiler_path: str = "dbprofiler.py",
     target_url: str | None = None,
+    statements=(),
 ) -> Kit:
     """Derive a complete kit from a profile. Writes nothing."""
     available = kit_schemas(profile)
@@ -5273,6 +5846,8 @@ def build_kit(
     indexes = [i for i in profile.get("indexes", ()) if i.get("schema") == schema]
     sequences = [q for q in profile.get("sequences", ()) if q.get("schema") == schema]
     yaml_name = KIT_YAML.format(schema=schema)
+    draft = derive_workload(statements, schema, tables, indexes, relationships)
+    workload_status, workload_todo = _workload_readme(draft, bool(statements))
 
     common = {
         "SCHEMA": schema,
@@ -5302,7 +5877,7 @@ def build_kit(
             ),
         ),
         (KIT_KEYS, _fill(EMIT_KEYS, FAN_OUT=_fan_out_table(relationships, schema), **common)),
-        (KIT_WORKLOAD, _fill(EMIT_WORKLOAD, **common)),
+        (KIT_WORKLOAD, render_workload(draft, common)),
         (
             KIT_GEN_IMPORT,
             _fill(
@@ -5341,6 +5916,8 @@ def build_kit(
                 EMIT_README,
                 DERIVED=_derived_summary(tables, order, scale, procs),
                 FLAGGED=_flagged_section(tables, indexes),
+                WORKLOAD_STATUS=workload_status,
+                WORKLOAD_TODO=workload_todo,
                 **common,
             ),
         ),
@@ -5364,6 +5941,27 @@ def default_kit_output(bundle: Path) -> Path:
     # spelled the bundle, and resolving would print a path through whatever
     # symlinks the platform happens to use for temporary and home directories.
     return bundle.parent / (name + "-kit")
+
+
+def _untouched_workload_stub(name: str, existing: str) -> bool:
+    """True for a workload.py stub that holds nothing anyone wrote.
+
+    Byte comparison against a fresh stub cannot see this across releases: a
+    stub emitted by an earlier version differs from today's template without
+    having been touched, and keeping it would hide a drafted workload behind a
+    message saying it had been edited. A stub whose loop, BOOTSTRAP and
+    FINALIZE are all still empty has nothing to lose.
+    """
+    if name != KIT_WORKLOAD:
+        return False
+    flag = _WORKLOAD_STUB_FLAG.search(existing)
+    is_stub = flag.group(1) == "True" if flag else "THIS FILE IS A STUB" in existing
+    return (
+        is_stub
+        and "return [self.todo_transaction]" in existing
+        and "\nBOOTSTRAP: tuple = ()\n" in existing
+        and "\nFINALIZE: tuple = ()\n" in existing
+    )
 
 
 def write_kit(kit: Kit, destination: Path, force: bool = False) -> tuple[str, ...]:
@@ -5391,7 +5989,8 @@ def write_kit(kit: Kit, destination: Path, force: bool = False) -> tuple[str, ..
                 existing = target.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 existing = None
-            if existing is not None and existing != body:
+            if (existing is not None and existing != body
+                    and not _untouched_workload_stub(name, existing)):
                 preserved.append(name)
                 continue
         target.write_text(body, encoding="utf-8")
@@ -5404,6 +6003,7 @@ def run_generate(args) -> int:
     """Build a kit from a bundle. Opens no connection and starts no child process."""
     bundle = Path(args.bundle)
     profile = read_bundle_profile(bundle)
+    statements = read_bundle_statements(bundle)
 
     available = kit_schemas(profile)
     schema = args.schema
@@ -5433,14 +6033,21 @@ def run_generate(args) -> int:
         output=str(destination.resolve()),
         dbprofiler_path=str(Path(__file__).resolve()),
         target_url=target,
+        statements=statements,
     )
 
     progress(f"schema {kit.schema}: {len(kit.entries)} files")
     preserved = write_kit(kit, destination, force=args.force)
     for name in preserved:
         progress(f"kept {name}: it has been edited, so it was not replaced")
-    if not preserved:
-        progress("keys.py and workload.py are stubs; see README.md")
+    if KIT_WORKLOAD not in preserved:
+        workload = kit.files[KIT_WORKLOAD]
+        if "WORKLOAD_IS_STUB = True" in workload:
+            progress("workload.py is a stub; see README.md")
+        else:
+            progress("workload.py is a generated draft; review it before running")
+    if KIT_KEYS not in preserved:
+        progress("keys.py is a stub; see README.md")
 
     # stdout carries the output path and nothing else, as with a bundle.
     print(destination)
@@ -5491,7 +6098,9 @@ TARGET_SQL_COPY = (
 # one partway and leave a half-populated table behind.
 DEFAULT_REPRODUCE_TIMEOUT = 7200
 
-REPRODUCE_STEPS = ("schema", "generate", "load", "validate", "analyze")
+REPRODUCE_STEPS = (
+    "schema", "bootstrap", "generate", "load", "finalize", "validate", "analyze", "run",
+)
 
 # psql for running a script. PSQL_ARGS is shaped for single queries whose rows
 # are parsed; a script's output is for the operator.
@@ -5550,11 +6159,20 @@ def build_target_config(args, env: dict | None = None) -> PostgresConfig:
     )
 
 
-def selected_steps(spec: str | None) -> list:
-    """Resolve a --steps selection, keeping dependency order whatever was typed."""
+def selected_steps(spec: str | None, run: bool = False) -> list:
+    """Resolve a --steps selection, keeping dependency order whatever was typed.
+
+    No selection builds the dataset and stops: the run step is load on the
+    target for minutes, so it is named in --steps or asked for with --run.
+    """
     if not spec:
-        return list(REPRODUCE_STEPS)
+        wanted = {step for step in REPRODUCE_STEPS if step != "run"}
+        if run:
+            wanted.add("run")
+        return [step for step in REPRODUCE_STEPS if step in wanted]
     wanted = {part.strip() for part in spec.split(",") if part.strip()}
+    if run:
+        wanted.add("run")
     unknown = sorted(wanted - set(REPRODUCE_STEPS))
     if unknown:
         raise ConfigError(
@@ -5715,6 +6333,183 @@ def _reproduce_analyze(manifest: dict, config: PostgresConfig) -> None:
         run_psql(TARGET_SQL_ANALYZE.format(table=f"{schema}.{table}"), config)
 
 
+# The steps after the load that need the kit's workload.py, and the workload
+# run itself. bootstrap and finalize are no-ops for a stub, so they belong in
+# the default sequence; run is minutes of load on the target and is only ever
+# asked for.
+WORKLOAD_STEPS = ("bootstrap", "finalize", "run")
+
+DEFAULT_RUN_DURATION = 300
+DEFAULT_RUN_CONCURRENCY = 32
+
+# The flag a workload.py sets to say loop() does real work. A kit generated
+# before the flag existed is judged by its stub banner instead.
+_WORKLOAD_STUB_FLAG = re.compile(r"(?m)^WORKLOAD_IS_STUB\s*=\s*(True|False)\b")
+
+# The non-secret connection settings a workload child can be handed on its
+# command line. User and password stay in the environment.
+_CHILD_URI_PARAMS = ("sslmode", "sslrootcert", "sslcert", "connect_timeout")
+
+
+def workload_is_stub(path: Path) -> bool:
+    """True while a kit's workload.py has not been made to do anything."""
+    text = Path(path).read_text(encoding="utf-8")
+    flag = _WORKLOAD_STUB_FLAG.search(text)
+    if flag:
+        return flag.group(1) == "True"
+    return "THIS FILE IS A STUB" in text
+
+
+def run_total_ops(output: str) -> int:
+    """Transactions a dbworkload run completed, from its last __cycle__ row.
+
+    A worker whose every transaction raises never finishes a cycle, so no
+    __cycle__ row is printed at all -- which is how a stub workload used to
+    report success while doing nothing.
+    """
+    total = 0
+    for line in output.splitlines():
+        if "__cycle__" not in line:
+            continue
+        numbers = re.findall(r"\d[\d,]*", line.split("__cycle__", 1)[1])
+        if len(numbers) >= 2:
+            total = int(numbers[1].replace(",", ""))
+    return total
+
+
+def run_completed_names(output: str) -> set:
+    """Transaction functions with a row in dbworkload's final report."""
+    names = set()
+    for line in output.splitlines():
+        fields = [f.strip() for f in line.split("\u2502")]
+        if len(fields) > 3 and fields[1].isdigit():
+            names.add(fields[2])
+    return names
+
+
+def kit_shape_names(path: Path) -> list:
+    """The shape names in a workload.py's SHAPES, or [] if it has none to read."""
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    for node in tree.body:
+        target = getattr(node, "target", None) or (getattr(node, "targets", None) or [None])[0]
+        if getattr(target, "id", None) == "SHAPES" and getattr(node, "value", None):
+            try:
+                return [str(shape[0]) for shape in ast.literal_eval(node.value)]
+            except (ValueError, TypeError, IndexError):
+                return []
+    return []
+
+
+def workload_child(config: PostgresConfig, schema: str) -> tuple[PostgresConfig, str]:
+    """A config and URI for a child that runs the kit's workload.py.
+
+    search_path goes in as a connection default (PGOPTIONS, and options= in the
+    URI for dbworkload) because dbworkload calls setup() once per thread: a
+    connection it reopens after an error never sees a SET again. The URI names
+    only where to connect; who connects stays in PGUSER and PGPASSWORD.
+    """
+    option = f"-csearch_path={schema}"
+    child = dataclasses.replace(config, env={**config.env, "PGOPTIONS": option})
+    env = child.env
+    netloc = env.get("PGHOST", "")
+    if env.get("PGPORT"):
+        netloc += f":{env['PGPORT']}"
+    query = {
+        key: env[LIBPQ_QUERY_PARAMS[key]]
+        for key in _CHILD_URI_PARAMS
+        if env.get(LIBPQ_QUERY_PARAMS[key])
+    }
+    query["options"] = option
+    uri = urllib.parse.urlunsplit((
+        "postgresql",
+        netloc,
+        "/" + urllib.parse.quote(env.get("PGDATABASE", "")),
+        urllib.parse.urlencode(query, quote_via=urllib.parse.quote, safe="/"),
+        "",
+    ))
+    return child, uri
+
+
+def kit_python(config: PostgresConfig) -> str:
+    """The interpreter that runs workload.py: the one dbworkload runs on.
+
+    workload.py needs psycopg, and dbworkload's postgres driver depends on it,
+    so dbworkload's own interpreter is the one guaranteed to have it. PYTHON
+    overrides, as it does for reproduce.sh.
+    """
+    if os.environ.get("PYTHON"):
+        return os.environ["PYTHON"]
+    located = shutil.which(config.dbworkload_path)
+    if located:
+        try:
+            with open(located, encoding="utf-8", errors="replace") as handle:
+                first = handle.readline().strip()
+        except OSError:
+            first = ""
+        if first.startswith("#!/") and " " not in first:
+            return first[2:]
+    return sys.executable
+
+
+def _reproduce_workload_script(kit: Path, manifest: dict, config: PostgresConfig, step: str):
+    child, uri = workload_child(config, manifest["schema"])
+    progress(f"workload.py {step}")
+    output = run_command(
+        [kit_python(config), str(kit / KIT_WORKLOAD), step, uri], child, f"workload.py {step}"
+    )
+    for line in output.splitlines():
+        if line.strip():
+            progress(line.strip())
+
+
+def _reproduce_run(kit: Path, manifest: dict, config: PostgresConfig, args) -> None:
+    workload = kit / KIT_WORKLOAD
+    if workload_is_stub(workload):
+        raise ConfigError(
+            f"{workload} is still a stub (WORKLOAD_IS_STUB = True), so a run would do "
+            "nothing and look like it worked. Implement loop() and set the flag to False, "
+            "or regenerate from a bundle that carries pg_stat_statements for a draft."
+        )
+    duration = int(getattr(args, "duration", DEFAULT_RUN_DURATION))
+    concurrency = int(getattr(args, "concurrency", DEFAULT_RUN_CONCURRENCY))
+    child, uri = workload_child(config, manifest["schema"])
+    progress(f"running the workload: {concurrency} workers for {duration}s")
+    output = run_command(
+        [
+            config.dbworkload_path, "run",
+            "-w", str(workload),
+            "--uri", uri,
+            "--driver", "postgres",
+            "-c", str(concurrency),
+            "-d", str(duration),
+            "-a", "dbprofiler",
+        ],
+        dataclasses.replace(child, timeout=max(config.timeout, duration + 600)),
+        "dbworkload",
+    )
+    total = run_total_ops(output)
+    if total == 0:
+        raise CommandError(
+            "the workload ran but completed no transaction; every one failed. Run "
+            "reproduce.sh --start-at run to watch the errors as they happen."
+        )
+    for line in output.splitlines():
+        if line.startswith("\u2502"):
+            progress(line)
+    progress(f"{total:,} transactions completed")
+    # dbworkload logs a failing transaction and carries on, so one shape can
+    # fail every time while the others keep the total healthy.
+    missing = [n for n in kit_shape_names(workload) if n not in run_completed_names(output)]
+    if missing:
+        progress(
+            "warning: " + ", ".join(missing) + " never completed a transaction; every "
+            "attempt failed. reproduce.sh --start-at run shows the errors as they happen"
+        )
+
+
 def run_reproduce(args) -> int:
     """Collect, derive and load as far as the operator's arguments require."""
     start = reproduce_start(getattr(args, "kit", None), getattr(args, "bundle", None))
@@ -5760,7 +6555,7 @@ def run_reproduce(args) -> int:
         kit = Path(args.kit)
 
     manifest = read_kit_manifest(kit)
-    steps = selected_steps(getattr(args, "steps", None))
+    steps = selected_steps(getattr(args, "steps", None), getattr(args, "run", False))
     config = build_target_config(args)
 
     progress(f"kit {kit} -> schema {manifest['schema']}, steps: {', '.join(steps)}")
@@ -5775,6 +6570,10 @@ def run_reproduce(args) -> int:
             _reproduce_validate(manifest, config)
         elif step == "analyze":
             _reproduce_analyze(manifest, config)
+        elif step in ("bootstrap", "finalize"):
+            _reproduce_workload_script(kit, manifest, config, step)
+        elif step == "run":
+            _reproduce_run(kit, manifest, config, args)
 
     progress("done")
     print(kit)
@@ -6093,6 +6892,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--steps",
         metavar="LIST",
         help="comma-separated subset of: " + ", ".join(REPRODUCE_STEPS),
+    )
+    reproduce.add_argument(
+        "--run",
+        action="store_true",
+        help="run the kit's workload against the target after building it",
+    )
+    reproduce.add_argument(
+        "--duration", type=int, default=DEFAULT_RUN_DURATION, metavar="SECONDS",
+        help=f"how long the run step drives the workload (default: {DEFAULT_RUN_DURATION})",
+    )
+    reproduce.add_argument(
+        "--concurrency", type=int, default=DEFAULT_RUN_CONCURRENCY, metavar="N",
+        help=f"workers for the run step (default: {DEFAULT_RUN_CONCURRENCY})",
     )
     reproduce.add_argument(
         "--regenerate",

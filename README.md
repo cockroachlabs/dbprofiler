@@ -195,7 +195,7 @@ kit/
 ├── <schema>.yaml      # dbworkload generation definition
 ├── gen_yaml.py        # rebuilds that definition from the bundle
 ├── keys.py            # stub: keys that must agree across tables
-├── workload.py        # stub: the workload, plus bootstrap and finalize
+├── workload.py        # the workload, drafted from the bundle's statements
 ├── gen_import.py      # emits IMPORT INTO, in foreign-key order
 ├── reproduce.sh       # driver: schema, load, validate, refresh, run
 └── README.md          # what was derived, and what still needs judgment
@@ -220,8 +220,8 @@ as recorded, and row counts from the planner's estimates divided by `--scale`.
 derives one sub-seed per generation process from it, so the same definition generated with
 a different `-x` is different data.
 
-Three things do not follow from per-column statistics, and `generate` emits them as stubs
-that say so rather than as plausible guesses:
+Two things do not follow from per-column statistics, and `generate` emits them as stubs
+that say so rather than as plausible guesses. A third, the workload, it drafts:
 
 - **Keys that span tables.** Each column is generated independently, so a child's foreign
   key holds a value its parent does not have. Until `keys.py` is implemented, joins return
@@ -229,15 +229,26 @@ that say so rather than as plausible guesses:
 - **Which most-common values are a vocabulary.** They are reproduced verbatim, which is
   right for statuses and types the schema's constraints are written against, and wrong for
   identifiers that should be synthesized at the same shape and cardinality.
-- **The workload.** `observations/pg_stat_statements.csv` has the statement text and call
-  counts to transcribe it from.
+- **The workload** is drafted from `observations/pg_stat_statements.csv`. Every SELECT,
+  INSERT, UPDATE or DELETE on the kit's schema whose placeholders can each be tied to a
+  column — `col = $1`, `col IN ($2, $3)`, a position in an INSERT's column list — becomes
+  a transaction in `workload.py`, weighted by its call count. At run time each placeholder
+  is bound to a value sampled from the rows already loaded, so reads find rows; an
+  INSERT's key columns get freshly minted values instead, so it does not collide. The
+  busiest 25 shapes are drafted. Everything else — utility statements, catalog queries,
+  CTEs, a placeholder inside a function call, anything with a `COUNT` — is listed in
+  `NOT_MODELED` with the reason, and in the kit README. A bundle without
+  `pg_stat_statements` gets a stub, as before. Either way `workload.py` carries
+  `WORKLOAD_IS_STUB`, and the run step refuses to start while it is `True`.
 
 The generated `README.md` lists these per bundle, with the table it applies to.
 
 Regenerating over an existing kit is safe. The derived files are refreshed, and a `keys.py`
 or `workload.py` that differs from a fresh stub is kept and reported rather than
 overwritten — so changing `--scale` after implementing a key generator does not cost that
-work. `--force` replaces the stubs instead.
+work. A `workload.py` stub that was never touched — its loop, `BOOTSTRAP` and `FINALIZE`
+all still empty — is replaced even when an earlier release wrote it, so regenerating picks
+up a drafted workload. `--force` replaces the stubs instead.
 
 ## Building a reproduction
 
@@ -251,9 +262,21 @@ python3 dbprofiler.py reproduce --scale 1000
 ```
 
 One command, from a downloaded `dbprofiler.py` in any directory: it collects the source
-profile, derives a kit beside it, applies the schema, generates the data, loads every
-table in foreign-key order, validates the foreign keys and refreshes the target's
-statistics.
+profile, derives a kit beside it, applies the schema, runs the workload's bootstrap,
+generates the data, loads every table in foreign-key order, runs finalize, validates the
+foreign keys and refreshes the target's statistics.
+
+Add `--run` to drive the workload against the loaded database afterwards
+(`--duration`, default 300 seconds; `--concurrency`, default 32):
+
+```bash
+python3 dbprofiler.py reproduce --bundle b.zip --scale 1000 --run --duration 600
+```
+
+The run is never implied: it is minutes of load on the target. It refuses a
+`workload.py` whose `WORKLOAD_IS_STUB` is still `True`, and fails a run that completes no
+transaction — dbworkload logs a failing transaction and carries on, so without that check
+a broken workload reports success having done nothing.
 
 How much you supply decides where it starts, so a run can be resumed rather than redone:
 
@@ -264,8 +287,10 @@ How much you supply decides where it starts, so a run can be resumed rather than
 | `reproduce --kit ./b-kit` | drive that kit |
 
 `--workdir` says where a collected bundle and derived kit land (default: the current
-directory). `--steps` runs a subset (`schema`, `generate`, `load`, `validate`,
-`analyze`), so each stage is independently re-runnable.
+directory). `--steps` runs a subset (`schema`, `bootstrap`, `generate`, `load`,
+`finalize`, `validate`, `analyze`, `run`), so each stage is independently re-runnable.
+The kit's own `reproduce.sh` runs the same sequence and applies the same two checks to its
+`run` step.
 
 The target database must already exist; everything inside it is created by the kit.
 
@@ -290,6 +315,9 @@ Deliberately out of scope for now, so that what is here can be reviewed as a who
 - **No other source types.** MySQL and Oracle would each be their own subcommand.
 - **`generate` does not load anything.** It writes a kit; running it is the operator's
   step, and the stubs it leaves have to be filled before a reproduction is meaningful.
+- **The drafted workload is a draft.** It runs each shape as its own transaction with
+  sampled values. Multi-statement transactions, think time, and statements it could not
+  bind are left to a person; `NOT_MODELED` lists the last.
 - **Tier 1 workload telemetry only** — table, index, and statement counters. Per-block
   I/O, replication, bgwriter and WAL, and function statistics are not collected.
 - **No redaction or masking.** Statistics are published as PostgreSQL computed them.
@@ -309,8 +337,8 @@ python3 dbprofiler.py --check-safety
 ruff check                        # optional
 ```
 
-Integration tests run against a PostgreSQL 16 in Docker and are skipped unless
-configured — a plain `python3 -m unittest` opens no sockets. CI runs them from the same
+Integration tests run against a PostgreSQL 16 and a CockroachDB in Docker and are skipped
+unless configured — a plain `python3 -m unittest` opens no sockets. CI runs them from the same
 Compose file; locally you start the server yourself. They build a uniquely named
 disposable schema, run the shipped script against it as a subprocess, check the bundle,
 and drop the schema again:

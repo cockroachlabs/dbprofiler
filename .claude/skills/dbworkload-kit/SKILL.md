@@ -9,11 +9,11 @@ Five steps. `dbprofiler` does steps 0 and 1; the rest is judgement work this ski
 carries, because per-column statistics cannot supply it.
 
     0. collect    dbprofiler postgres   -> a bundle (.zip)
-    1. generate   dbprofiler generate   -> a kit (8 files, 2 of them stubs)
+    1. generate   dbprofiler generate   -> a kit (keys.py a stub, workload.py drafted)
     2. keys       fill keys.py          <- joins do not resolve until this is done
     3. values     classify the MCVs     <- vocabulary stays, identifiers get synthesized
-    4. workload   fill workload.py      <- transcribed from pg_stat_statements
-    5. load       reproduce.sh          -> a loaded, validated database
+    4. workload   review workload.py    <- drafted from pg_stat_statements
+    5. load, run  reproduce             -> a loaded database, then the workload against it
 
 Read `<kit>/README.md` before starting step 2: it records what was derived for that
 specific bundle and lists its TODOs with the tables they apply to.
@@ -130,6 +130,15 @@ appears in several tables, so they still agree.
 execution time for every shape the source ran. That is the source of truth; do not invent
 a workload.
 
+`generate` drafts it. Each statement whose placeholders it could tie to columns is an
+entry in `SHAPES` — `(name, weight, sql, params)`, weight being the call count — and each
+placeholder is bound at run time to a value sampled from the loaded rows, or minted fresh
+for an INSERT's key. `NOT_MODELED` lists the rest with the reason. Start from those two:
+keep or reweight the shapes, transcribe what matters from `NOT_MODELED`, and group
+statements that the application runs together into one transaction where the mix
+depends on it. `WORKLOAD_IS_STUB` must be `False` before anything will run it; a draft
+already is, and a stub flips it when `loop()` is implemented.
+
 - Transcribe the shapes that matter. Weight by **call count**, not by guess. Keeping the
   weights in the counters' own units rather than percentages keeps rare-but-expensive
   paths expressible.
@@ -150,9 +159,14 @@ empty-string fixup (loading with `NULL ''` turns a real empty string into NULL).
 
 Two ways to run it. `dbprofiler reproduce` does the whole path in one command, reading
 `DBPROFILER_POSTGRES_URL` and `DBPROFILER_TARGET_URL`; `--bundle` or `--kit` resumes from
-a later stage, and `--steps` runs a subset. The kit's own
-`reproduce.sh` does the same and adds the workload run, `--recreate-database` and
-`--concurrency`; `--start-at` / `--stop-after` make each step re-runnable.
+a later stage, `--steps` runs a subset, and `--run` (with `--duration`, `--concurrency`)
+drives the workload once the data is loaded. The kit's own `reproduce.sh` runs the same
+sequence and adds `--recreate-database`; `--start-at` / `--stop-after` make each step
+re-runnable.
+
+Both refuse to run a stub workload, and both fail a run that completes no transaction:
+dbworkload logs a failing transaction and keeps going, so a run that "succeeded" with
+nothing in its report is a broken workload, not a quiet one.
 
 Expect the load to stop while `keys.py` is a stub — on a duplicate key for any unique
 column that is not a uuid, or on a foreign key violation. Both are the stub, not the data

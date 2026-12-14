@@ -14,11 +14,13 @@ the real thing.
 
 import argparse
 import ast
+import collections
 import contextlib
 import csv
 import dataclasses
 import fnmatch
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -5185,9 +5187,12 @@ class TestReproduceConfig(unittest.TestCase):
 
 class TestReproduceSteps(unittest.TestCase):
     def test_the_steps_are_in_dependency_order(self):
+        # The same order reproduce.sh uses: reference rows before the bulk load
+        # that points at them, fixups after it, the workload last.
         self.assertEqual(
             list(dbprofiler.REPRODUCE_STEPS),
-            ["schema", "generate", "load", "validate", "analyze"],
+            ["schema", "bootstrap", "generate", "load", "finalize", "validate",
+             "analyze", "run"],
         )
 
     def test_an_unknown_step_is_refused(self):
@@ -5197,8 +5202,16 @@ class TestReproduceSteps(unittest.TestCase):
     def test_a_subset_keeps_dependency_order(self):
         self.assertEqual(dbprofiler.selected_steps("analyze,schema"), ["schema", "analyze"])
 
-    def test_no_selection_means_everything(self):
-        self.assertEqual(dbprofiler.selected_steps(None), list(dbprofiler.REPRODUCE_STEPS))
+    def test_no_selection_builds_the_dataset_without_running_the_workload(self):
+        # Running a workload is minutes of load on the target, and a fresh kit's
+        # workload is a stub. It is asked for, never implied.
+        self.assertEqual(
+            dbprofiler.selected_steps(None),
+            [s for s in dbprofiler.REPRODUCE_STEPS if s != "run"],
+        )
+
+    def test_run_can_be_named_explicitly(self):
+        self.assertEqual(dbprofiler.selected_steps("run,load"), ["load", "run"])
 
 
 class TestReproduceDrivesChildren(unittest.TestCase):
@@ -5431,6 +5444,745 @@ class TestReproduceCliSurface(unittest.TestCase):
                            "--schema", "s", "--workdir", "/srv/work"])
         self.assertEqual((args.scale, args.procs, args.schema), (70, 4, "s"))
         self.assertEqual(args.workdir, "/srv/work")
+# --- workload draft ------------------------------------------------------------
+#
+# pg_stat_statements carries the statement text and call counts the source ran.
+# generate turns the shapes it can bind into a runnable draft workload.py, and
+# says which ones it could not and why, rather than guessing.
+
+STATEMENT_COLUMNS = (
+    "queryid", "query_text", "calls", "rows", "total_exec_time", "mean_exec_time",
+    "stddev_exec_time", "shared_blks_hit", "shared_blks_read", "shared_blks_dirtied",
+    "shared_blks_written", "temp_blks_read", "temp_blks_written",
+)
+
+
+def statement(text, calls=100, total=10.0):
+    return {"query_text": text, "calls": calls, "total_exec_time": total}
+
+
+def statements_csv(rows):
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(STATEMENT_COLUMNS)
+    for i, row in enumerate(rows, 1):
+        writer.writerow([i, row["query_text"], row["calls"], 1, row["total_exec_time"],
+                         1.0, 0.0, 0, 0, 0, 0, 0, 0])
+    return out.getvalue().encode()
+
+
+def write_statements_bundle(directory, rows, profile=None, corrupt=False):
+    """A kit bundle that also carries observations/pg_stat_statements.csv."""
+    directory = write_kit_bundle(directory, profile=profile)
+    data = statements_csv(rows)
+    (directory / "observations" / "pg_stat_statements.csv").write_bytes(data)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    digest = "0" * 64 if corrupt else hashlib.sha256(data).hexdigest()
+    manifest["payloads"].append(
+        {"path": "observations/pg_stat_statements.csv", "sha256": digest,
+         "row_count": len(rows)}
+    )
+    (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return directory
+
+
+def shop_profile():
+    """customer (uuid key) and orders (bigint key), enough for every binding."""
+    customer = kit_table("customer", [
+        kit_column("id", "uuid", table="customer", is_nullable=False),
+        kit_column("status", "character varying(20)", table="customer", ordinal=2),
+        kit_column("created_at", "timestamp with time zone", table="customer", ordinal=3),
+    ])
+    orders = kit_table("orders", [
+        kit_column("id", "bigint", table="orders", is_nullable=False),
+        kit_column("customer_id", "uuid", table="orders", ordinal=2),
+        kit_column("quantity", "integer", table="orders", ordinal=3),
+        kit_column("note", "text", table="orders", ordinal=4),
+    ])
+    return kit_profile(
+        tables=[customer, orders],
+        relationships=[],
+        indexes=[
+            kit_index("customer", "customer_pkey", ["id"], is_primary=True),
+            kit_index("orders", "orders_pkey", ["id"], is_primary=True),
+        ],
+    )
+
+
+def derive(rows, profile=None):
+    profile = profile or shop_profile()
+    return dbprofiler.derive_workload(
+        rows, KIT_SCHEMA, profile["tables"], profile["indexes"],
+        profile.get("relationships", ()),
+    )
+
+
+def only_shape(draft):
+    if len(draft.shapes) != 1:
+        raise AssertionError(f"expected one shape, got {draft.shapes!r} / {draft.skipped!r}")
+    return draft.shapes[0]
+
+
+class TestWorkloadDerivation(unittest.TestCase):
+    def test_an_equality_binds_a_sample_of_its_column(self):
+        shape = only_shape(derive([statement(
+            f"SELECT id FROM {KIT_SCHEMA}.customer WHERE status = $1"
+        )]))
+        self.assertEqual(shape.params, (("p1", "sample", ("customer", "status")),))
+        self.assertIn("%(p1)s", shape.sql)
+        self.assertNotIn("$1", shape.sql)
+
+    def test_an_alias_resolves_to_its_table(self):
+        shape = only_shape(derive([statement(
+            "SELECT o.id FROM orders o JOIN customer AS c ON c.id = o.customer_id "
+            "WHERE o.quantity > $1 AND c.status = $2"
+        )]))
+        self.assertEqual(
+            shape.params,
+            (("p1", "sample", ("orders", "quantity")), ("p2", "sample", ("customer", "status"))),
+        )
+
+    def test_a_reversed_comparison_and_a_cast_still_bind(self):
+        shape = only_shape(derive([statement(
+            "SELECT id FROM orders WHERE $1::int4 <= quantity"
+        )]))
+        self.assertEqual(shape.params, (("p1", "sample", ("orders", "quantity")),))
+        self.assertIn("%(p1)s::int4", shape.sql)
+
+    def test_in_lists_and_between_bind_every_placeholder(self):
+        shape = only_shape(derive([statement(
+            "SELECT id FROM orders WHERE quantity BETWEEN $1 AND $2 AND note IN ($3, $4)"
+        )]))
+        self.assertEqual([p[0] for p in shape.params], ["p1", "p2", "p3", "p4"])
+        self.assertEqual(shape.params[3], ("p4", "sample", ("orders", "note")))
+
+    def test_limit_and_offset_get_constants(self):
+        shape = only_shape(derive([statement(
+            "SELECT id FROM orders WHERE note = $1 ORDER BY id LIMIT $2 OFFSET $3"
+        )]))
+        self.assertEqual(shape.params[1], ("p2", "const", 10))
+        self.assertEqual(shape.params[2], ("p3", "const", 0))
+
+    def test_an_insert_binds_by_position_and_mints_fresh_keys(self):
+        shape = only_shape(derive([statement(
+            "INSERT INTO orders (id, customer_id, quantity, note) VALUES ($1, $2, $3, $4)"
+        )]))
+        kinds = {p[0]: p[1] for p in shape.params}
+        # A sampled primary key would collide with the row it was sampled from.
+        self.assertEqual(kinds["p1"], "int")
+        # No relationship is declared here, so the column samples itself.
+        self.assertEqual(shape.params[1], ("p2", "sample", ("orders", "customer_id")))
+        self.assertEqual(shape.params[2], ("p3", "sample", ("orders", "quantity")))
+
+    def test_a_function_call_in_values_is_not_mistaken_for_the_row(self):
+        # The row is the outer parenthesis. Reading the innermost one would map
+        # concat's arguments onto the table's first columns.
+        draft = derive([statement(
+            "INSERT INTO orders (id, quantity, note) VALUES ($1, $2, concat($3, $4))"
+        )])
+        self.assertEqual(draft.shapes, ())
+        self.assertIn("$3", draft.skipped[0][1])
+
+    def test_a_function_call_without_placeholders_leaves_the_row_bindable(self):
+        shape = only_shape(derive([statement(
+            "INSERT INTO orders (id, quantity, note) VALUES ($1, $2, md5(random()::text))"
+        )]))
+        # $1 and $2 keep their own columns rather than shifting.
+        self.assertEqual(shape.params, (("p1", "int", 63),
+                                        ("p2", "sample", ("orders", "quantity"))))
+
+    def test_multi_row_values_bind_every_row(self):
+        shape = only_shape(derive([statement(
+            "INSERT INTO orders (id, quantity) VALUES ($1, $2), ($3, $4)"
+        )]))
+        self.assertEqual([p[1] for p in shape.params], ["int", "sample", "int", "sample"])
+
+    def test_a_key_that_is_also_a_foreign_key_samples_its_parent(self):
+        # A unique foreign key (one payment per order) must point at a row that
+        # exists. Minting a fresh value would violate the foreign key every time.
+        profile = shop_profile()
+        profile["relationships"] = [kit_relationship(
+            "orders", "customer", child_columns=("customer_id",), parent_columns=("id",))]
+        profile["indexes"].append(
+            kit_index("orders", "orders_customer_key", ["customer_id"], is_unique=True))
+        shape = only_shape(derive([statement(
+            "INSERT INTO orders (id, customer_id) VALUES ($1, $2)"
+        )], profile))
+        self.assertEqual(shape.params[1], ("p2", "sample", ("customer", "id")))
+
+    def test_arithmetic_on_a_column_binds_to_that_column(self):
+        shape = only_shape(derive([statement(
+            "UPDATE orders SET quantity = quantity + $1 WHERE id = $2"
+        )]))
+        self.assertEqual(shape.params, (("p1", "sample", ("orders", "quantity")),
+                                        ("p2", "sample", ("orders", "id"))))
+
+    def test_arithmetic_on_a_function_is_still_unbound(self):
+        draft = derive([statement("SELECT id FROM orders WHERE quantity > abs(1) - $1")])
+        self.assertEqual(draft.shapes, ())
+
+    def test_a_uuid_key_is_minted_as_a_uuid(self):
+        shape = only_shape(derive([statement(
+            "INSERT INTO customer (id, status) VALUES ($1, $2)"
+        )]))
+        self.assertEqual(shape.params[0], ("p1", "uuid", None))
+
+    def test_a_foreign_key_value_on_insert_is_sampled_from_its_parent(self):
+        profile = shop_profile()
+        profile["relationships"] = [kit_relationship(
+            "orders", "customer", child_columns=("customer_id",), parent_columns=("id",))]
+        shape = only_shape(derive([statement(
+            "INSERT INTO orders (id, customer_id) VALUES ($1, $2)"
+        )], profile))
+        self.assertEqual(shape.params[1], ("p2", "sample", ("customer", "id")))
+
+    def test_an_update_binds_set_and_where(self):
+        shape = only_shape(derive([statement(
+            "UPDATE orders SET quantity = $1, note = $2 WHERE id = $3"
+        )]))
+        self.assertEqual(
+            [p[2] for p in shape.params],
+            [("orders", "quantity"), ("orders", "note"), ("orders", "id")],
+        )
+
+    def test_a_delete_binds_its_predicate(self):
+        shape = only_shape(derive([statement("DELETE FROM orders WHERE id = $1")]))
+        self.assertEqual(shape.params, (("p1", "sample", ("orders", "id")),))
+
+    def test_a_repeated_placeholder_is_bound_once(self):
+        shape = only_shape(derive([statement(
+            "SELECT id FROM orders WHERE quantity = $1 OR $1 IS NULL"
+        )]))
+        self.assertEqual(len(shape.params), 1)
+        self.assertEqual(shape.sql.count("%(p1)s"), 2)
+
+    def test_a_literal_percent_survives_the_placeholder_style(self):
+        shape = only_shape(derive([statement(
+            "SELECT id FROM orders WHERE note LIKE 'gift%' AND quantity = $1"
+        )]))
+        self.assertIn("'gift%%'", shape.sql)
+
+    def test_weights_are_the_call_counts(self):
+        draft = derive([
+            statement("SELECT id FROM orders WHERE id = $1", calls=900),
+            statement("SELECT id FROM customer WHERE id = $1", calls=100),
+        ])
+        self.assertEqual(sorted(s.weight for s in draft.shapes), [100, 900])
+        self.assertEqual(draft.shapes[0].weight, 900)
+
+    def test_names_are_unique_and_say_what_the_shape_is(self):
+        draft = derive([
+            statement("SELECT id FROM orders WHERE id = $1", calls=9),
+            statement("SELECT note FROM orders WHERE id = $1", calls=8),
+        ])
+        names = [s.name for s in draft.shapes]
+        self.assertEqual(len(set(names)), 2)
+        for name in names:
+            self.assertTrue(name.startswith("select_orders"), name)
+            self.assertTrue(name.isidentifier(), name)
+
+    def test_statements_outside_the_schema_are_summarized_not_listed(self):
+        # Catalog reads from monitoring, pg_dump and the profiler itself are not
+        # application traffic; listing each one buries the gaps that matter.
+        draft = derive([
+            statement("SELECT * FROM pg_catalog.pg_class WHERE oid = $1", calls=5),
+            statement("SELECT id FROM other_schema.orders WHERE id = $1", calls=6),
+            statement("SELECT id FROM invoices WHERE id = $1", calls=7),
+        ])
+        self.assertEqual(draft.shapes, ())
+        self.assertEqual(len(draft.skipped), 1)
+        what, reason = draft.skipped[0]
+        self.assertIn("3 statement(s)", what)
+        self.assertIn("18 calls", what)
+        self.assertIn(KIT_SCHEMA, reason)
+
+    def test_utility_statements_are_summarized_not_listed(self):
+        draft = derive([
+            statement("BEGIN"), statement("SET search_path = public"),
+            statement("COMMIT"), statement("VACUUM orders"),
+        ])
+        self.assertEqual(draft.shapes, ())
+        self.assertEqual(len(draft.skipped), 1)
+        self.assertIn("4 statement(s)", draft.skipped[0][0])
+        self.assertIn("not a SELECT", draft.skipped[0][1])
+
+    def test_application_gaps_are_listed_before_the_summaries(self):
+        draft = derive([
+            statement("BEGIN", calls=900),
+            statement("SELECT id FROM orders WHERE quantity = abs($1)", calls=5),
+        ])
+        self.assertIn("$1", draft.skipped[0][1])
+        self.assertIn("statement(s)", draft.skipped[-1][0])
+
+    def test_a_count_is_never_transcribed(self):
+        # Emitted kit files may not carry a COUNT. The statement is reported, not
+        # silently dropped -- and the report itself must not quote it.
+        draft = derive([statement("SELECT count(*) FROM orders WHERE note = $1")])
+        self.assertEqual(draft.shapes, ())
+        self.assertIn("COUNT", draft.skipped[0][1])
+        self.assertNotIn("COUNT(", " ".join(draft.skipped[0]).upper().replace(" (", "("))
+
+    def test_an_unbindable_placeholder_is_reported_by_number(self):
+        draft = derive([statement("SELECT id FROM orders WHERE quantity = abs($1)")])
+        self.assertEqual(draft.shapes, ())
+        self.assertIn("$1", draft.skipped[0][1])
+
+    def test_an_array_placeholder_is_reported(self):
+        draft = derive([statement("SELECT id FROM orders WHERE id = ANY($1)")])
+        self.assertEqual(draft.shapes, ())
+
+    def test_a_cte_is_left_for_a_person(self):
+        draft = derive([statement(
+            "WITH x AS (SELECT id FROM orders WHERE id = $1) SELECT * FROM x"
+        )])
+        self.assertEqual(draft.shapes, ())
+
+    def test_only_the_busiest_shapes_are_drafted(self):
+        rows = [statement(f"SELECT id FROM orders WHERE quantity = $1 AND {i} = {i}",
+                          calls=1000 - i)
+                for i in range(dbprofiler.DRAFT_MAX_SHAPES + 5)]
+        draft = derive(rows)
+        self.assertEqual(len(draft.shapes), dbprofiler.DRAFT_MAX_SHAPES)
+        self.assertEqual(len(draft.skipped), 5)
+        self.assertTrue(all("busiest" in reason for _, reason in draft.skipped))
+
+    def test_a_statement_never_called_is_ignored(self):
+        self.assertEqual(derive([statement("SELECT id FROM orders WHERE id = $1",
+                                           calls=0)]).shapes, ())
+
+    def test_a_statement_with_no_placeholders_is_modeled(self):
+        shape = only_shape(derive([statement("SELECT id FROM orders ORDER BY id LIMIT 5")]))
+        self.assertEqual(shape.params, ())
+
+
+def load_emitted_workload(text):
+    """Import an emitted workload.py from a file, without touching sys.modules."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "workload.py"
+        path.write_text(text)
+        spec = importlib.util.spec_from_file_location("emitted_workload", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return vars(module)
+
+
+class FakeCursor:
+    def __init__(self, log, rows):
+        self.log, self.rows, self.rowcount = log, rows, len(rows)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.log.append((sql, params))
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class FakeConnection:
+    def __init__(self, rows=(("sampled",),)):
+        self.log, self.rows = [], rows
+
+    def cursor(self):
+        return FakeCursor(self.log, self.rows)
+
+
+class TestWorkloadEmission(unittest.TestCase):
+    ROWS = [
+        statement(f"SELECT id FROM {KIT_SCHEMA}.customer WHERE status = $1", calls=300),
+        statement("INSERT INTO orders (id, quantity) VALUES ($1, $2)", calls=100),
+        statement("SELECT count(*) FROM orders"),
+    ]
+
+    def workload(self, rows=None):
+        rows = self.ROWS if rows is None else rows
+        return dbprofiler.build_kit(shop_profile(), statements=rows).files["workload.py"]
+
+    def test_a_draft_is_not_marked_as_a_stub(self):
+        text = self.workload()
+        self.assertIn("WORKLOAD_IS_STUB = False", text)
+        self.assertIn("GENERATED DRAFT", text)
+
+    def test_without_statements_it_stays_a_stub(self):
+        text = self.workload(rows=[])
+        self.assertIn("WORKLOAD_IS_STUB = True", text)
+        self.assertIn("THIS FILE IS A STUB", text)
+
+    def test_the_draft_passes_the_emitted_file_audit(self):
+        self.assertEqual(dbprofiler.audit_emitted(self.workload()), [])
+        self.assertNotIn("COUNT(", self.workload().upper())
+
+    def test_the_draft_is_valid_python(self):
+        compile(self.workload(), "workload.py", "exec")
+
+    def test_what_was_not_modeled_is_listed_with_a_reason(self):
+        text = self.workload()
+        self.assertIn("NOT MODELED", text)
+        self.assertIn("COUNT", text)
+        readme = dbprofiler.build_kit(shop_profile(), statements=self.ROWS).files["README.md"]
+        self.assertIn("not modeled", readme.lower())
+
+    def test_setup_samples_each_bound_column_once(self):
+        ns = load_emitted_workload(self.workload())
+        conn = FakeConnection()
+        w = ns["Workload"]({})
+        w.setup(conn, 0, 1)
+        sampled = [sql for sql, _ in conn.log]
+        # customer.status for the SELECT, orders.quantity for the INSERT; the
+        # minted orders.id is never sampled.
+        self.assertEqual(len(sampled), 2)
+        self.assertEqual(sum('"status"' in sql for sql in sampled), 1)
+        self.assertEqual(sum('"quantity"' in sql for sql in sampled), 1)
+        for sql in sampled:
+            self.assertIn("LIMIT", sql)
+            self.assertNotIn("ORDER BY", sql.upper())
+            self.assertNotIn('"id"', sql)
+
+    def test_loop_returns_one_named_transaction_per_cycle(self):
+        ns = load_emitted_workload(self.workload())
+        w = ns["Workload"]({})
+        w.setup(FakeConnection(), 0, 1)
+        names = set()
+        for _ in range(200):
+            txns = w.loop()
+            self.assertEqual(len(txns), 1)
+            names.add(txns[0].__name__)
+        self.assertEqual(names, {s.name for s in derive(self.ROWS).shapes})
+
+    def test_a_transaction_binds_sampled_and_minted_values(self):
+        ns = load_emitted_workload(self.workload())
+        w = ns["Workload"]({})
+        w.setup(FakeConnection(rows=(("active",),)), 0, 1)
+        by_name = {}
+        while len(by_name) < 2:
+            txn = w.loop()[0]
+            by_name[txn.__name__] = txn
+        conn = FakeConnection()
+        for _, txn in sorted(by_name.items()):
+            txn(conn)
+        executed = dict(conn.log)
+        select = next(sql for sql in executed if sql.startswith("SELECT"))
+        insert = next(sql for sql in executed if sql.startswith("INSERT"))
+        self.assertEqual(executed[select], {"p1": "active"})
+        self.assertIsInstance(executed[insert]["p1"], int)
+
+    def test_the_weights_follow_the_call_counts(self):
+        ns = load_emitted_workload(self.workload())
+        w = ns["Workload"]({})
+        w.setup(FakeConnection(), 0, 1)
+        picks = collections.Counter(w.loop()[0].__name__ for _ in range(4000))
+        select = next(n for n in picks if n.startswith("select"))
+        insert = next(n for n in picks if n.startswith("insert"))
+        self.assertGreater(picks[select] / picks[insert], 2.0)
+        self.assertLess(picks[select] / picks[insert], 4.5)
+
+    def test_an_empty_sample_binds_null_rather_than_failing(self):
+        ns = load_emitted_workload(self.workload())
+        w = ns["Workload"]({})
+        w.setup(FakeConnection(rows=()), 0, 1)
+        conn = FakeConnection()
+        for _ in range(50):
+            w.loop()[0](conn)
+        self.assertTrue(any(params == {"p1": None} for _, params in conn.log))
+
+    def test_the_stub_still_refuses_to_run(self):
+        ns = load_emitted_workload(self.workload(rows=[]))
+        w = ns["Workload"]({})
+        w.setup(FakeConnection(), 0, 1)
+        with self.assertRaises(NotImplementedError):
+            w.loop()[0](FakeConnection())
+
+
+class TestBundleStatements(unittest.TestCase):
+    def test_reads_the_statements_from_a_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = write_statements_bundle(tmp, [statement("SELECT 1", calls=7)])
+            rows = dbprofiler.read_bundle_statements(bundle)
+        self.assertEqual(rows, [{"query_text": "SELECT 1", "calls": 7,
+                                 "total_exec_time": 10.0}])
+
+    def test_a_bundle_without_statements_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(dbprofiler.read_bundle_statements(write_kit_bundle(tmp)), [])
+
+    def test_a_corrupt_statements_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = write_statements_bundle(tmp, [statement("SELECT 1")], corrupt=True)
+            with self.assertRaises(dbprofiler.BundleError):
+                dbprofiler.read_bundle_statements(bundle)
+
+    def test_generate_drafts_the_workload_from_the_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = write_statements_bundle(
+                Path(tmp) / "b", [statement("SELECT id FROM orders WHERE id = $1")],
+                profile=shop_profile(),
+            )
+            args = argparse.Namespace(bundle=str(bundle), output=str(Path(tmp) / "kit"),
+                                      scale=1, procs=8, schema=None, force=False,
+                                      target_url=None)
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                dbprofiler.run_generate(args)
+            text = (Path(tmp) / "kit" / "workload.py").read_text()
+        self.assertIn("WORKLOAD_IS_STUB = False", text)
+        self.assertIn("select_orders", text)
+
+
+class TestRegeneratingOverAnOlderStub(unittest.TestCase):
+    """A stub from an earlier release differs from today's bytes without anyone
+    having touched it. Keeping it would hide the drafted workload behind a
+    message saying it had been edited."""
+
+    def older_stub(self):
+        fresh = dbprofiler.build_kit(shop_profile()).files["workload.py"]
+        lines = [
+            line for line in fresh.splitlines(True) if not line.startswith("WORKLOAD_IS_STUB")
+        ]
+        return "".join(lines).replace("Workload for the", "Workload, for the")
+
+    def regenerate(self, existing):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "workload.py").write_text(existing)
+            kit = dbprofiler.build_kit(
+                shop_profile(), statements=[statement("SELECT id FROM orders LIMIT 1")])
+            kept = dbprofiler.write_kit(kit, Path(tmp))
+            return kept, (Path(tmp) / "workload.py").read_text()
+
+    def test_an_untouched_older_stub_is_replaced_by_the_draft(self):
+        kept, text = self.regenerate(self.older_stub())
+        self.assertNotIn("workload.py", kept)
+        self.assertIn("WORKLOAD_IS_STUB = False", text)
+
+    def test_a_stub_with_bootstrap_rows_is_kept(self):
+        edited = self.older_stub().replace(
+            "BOOTSTRAP: tuple = ()", "BOOTSTRAP: tuple = (('types', 'INSERT ...', []),)")
+        kept, text = self.regenerate(edited)
+        self.assertIn("workload.py", kept)
+        self.assertIn("'types'", text)
+
+    def test_an_implemented_workload_is_kept(self):
+        edited = self.older_stub().replace(
+            "return [self.todo_transaction]", "return [self.read_orders]")
+        kept, _ = self.regenerate(edited)
+        self.assertIn("workload.py", kept)
+
+
+# --- running the workload ----------------------------------------------------
+
+DBWORKLOAD_OUTPUT_WITH_OPS = """\
+       15  __cycle__               4     64,268        4,284        64,268           4,284
+│        15 │ __cycle__      │         4 │    64,268 │       4,284 │       0.80 │
+│        15 │ select_orders  │         4 │    64,268 │       4,284 │       0.25 │
+"""
+
+DBWORKLOAD_OUTPUT_WITHOUT_OPS = """\
+2026-11-17 15:18:54 [ERROR] run:874: error_type=NotImplementedError, msg=workload.py is a stub
+elapsed    id    threads    tot_ops    tot_ops/s    period_ops    period_ops/s
+│ elapsed   │ id   │ threads   │ tot_ops   │ tot_ops/s   │
+"""
+
+
+class TestRunOutput(unittest.TestCase):
+    def test_the_last_cycle_row_gives_the_total(self):
+        self.assertEqual(dbprofiler.run_total_ops(DBWORKLOAD_OUTPUT_WITH_OPS), 64268)
+
+    def test_no_cycle_row_means_nothing_ran(self):
+        self.assertEqual(dbprofiler.run_total_ops(DBWORKLOAD_OUTPUT_WITHOUT_OPS), 0)
+
+
+class TestWorkloadStubDetection(unittest.TestCase):
+    def test_a_fresh_stub_is_a_stub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dbprofiler.write_kit(dbprofiler.build_kit(shop_profile()), Path(tmp))
+            self.assertTrue(dbprofiler.workload_is_stub(Path(tmp) / "workload.py"))
+
+    def test_a_draft_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = dbprofiler.build_kit(
+                shop_profile(), statements=[statement("SELECT id FROM orders LIMIT 1")])
+            dbprofiler.write_kit(kit, Path(tmp))
+            self.assertFalse(dbprofiler.workload_is_stub(Path(tmp) / "workload.py"))
+
+    def test_flipping_the_flag_is_how_an_implementation_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dbprofiler.write_kit(dbprofiler.build_kit(shop_profile()), Path(tmp))
+            path = Path(tmp) / "workload.py"
+            path.write_text(path.read_text().replace(
+                "WORKLOAD_IS_STUB = True", "WORKLOAD_IS_STUB = False"))
+            self.assertFalse(dbprofiler.workload_is_stub(path))
+
+
+class TestReproduceWorkloadSteps(unittest.TestCase):
+    """bootstrap, finalize and run, driven the way the other steps are."""
+
+    def kit_dir(self, tmp, rows=()):
+        out = Path(tmp) / "kit"
+        dbprofiler.write_kit(dbprofiler.build_kit(shop_profile(), statements=rows), out)
+        return out
+
+    def run_with_spy(self, kit, steps, output=DBWORKLOAD_OUTPUT_WITH_OPS, **extra):
+        calls = []
+
+        def spy(argv, config, what):
+            calls.append((what, list(argv), dict(config.env)))
+            return output if (what == "dbworkload" and "run" in argv) else ""
+
+        args = argparse.Namespace(
+            kit=str(kit), target_url=f"postgresql://{USER}:{PASSWORD}@{HOST}:26257/example-db",
+            psql_path="psql", dbworkload_path="dbworkload",
+            timeout=dbprofiler.DEFAULT_REPRODUCE_TIMEOUT, steps=steps, regenerate=False,
+            run=False, duration=5, concurrency=2,
+        )
+        vars(args).update(extra)
+        with mock.patch.object(dbprofiler, "run_command", spy):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                dbprofiler.run_reproduce(args)
+        return calls
+
+    def test_bootstrap_and_finalize_run_the_kit_workload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = self.kit_dir(tmp)
+            calls = self.run_with_spy(kit, "bootstrap,finalize")
+        self.assertEqual([c[1][-2] for c in calls], ["bootstrap", "finalize"])
+        for _, argv, _ in calls:
+            self.assertEqual(argv[1], str(kit / "workload.py"))
+
+    def test_children_get_the_schema_on_their_search_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = self.run_with_spy(self.kit_dir(tmp), "bootstrap")
+        self.assertEqual(calls[0][2]["PGOPTIONS"], f"-csearch_path={KIT_SCHEMA}")
+
+    def test_the_run_step_refuses_a_stub_workload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(dbprofiler.ConfigError) as caught:
+                self.run_with_spy(self.kit_dir(tmp), "run")
+        self.assertIn("WORKLOAD_IS_STUB", str(caught.exception))
+
+    def test_the_run_step_drives_dbworkload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = self.kit_dir(tmp, rows=[statement("SELECT id FROM orders LIMIT 1")])
+            calls = self.run_with_spy(kit, "run")
+        what, argv, _ = calls[0]
+        self.assertEqual(what, "dbworkload")
+        self.assertEqual(argv[1], "run")
+        self.assertEqual(argv[argv.index("-w") + 1], str(kit / "workload.py"))
+        self.assertEqual(argv[argv.index("-d") + 1], "5")
+        self.assertEqual(argv[argv.index("-c") + 1], "2")
+        self.assertEqual(argv[argv.index("--driver") + 1], "postgres")
+
+    def test_a_run_that_completes_nothing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = self.kit_dir(tmp, rows=[statement("SELECT id FROM orders LIMIT 1")])
+            with self.assertRaises(dbprofiler.CommandError) as caught:
+                self.run_with_spy(kit, "run", output=DBWORKLOAD_OUTPUT_WITHOUT_OPS)
+        self.assertIn("no transaction", str(caught.exception))
+
+    def test_a_shape_that_never_completed_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = self.kit_dir(tmp, rows=[
+                statement("SELECT id FROM orders LIMIT 1", calls=9),
+                statement("SELECT id FROM customer LIMIT 1", calls=8),
+            ])
+            stderr = io.StringIO()
+            calls = []
+
+            def spy(argv, config, what):
+                calls.append(what)
+                # Only select_orders appears in the report.
+                return DBWORKLOAD_OUTPUT_WITH_OPS
+
+            args = argparse.Namespace(
+                kit=str(kit), target_url=f"postgresql://{HOST}:26257/example-db",
+                psql_path="psql", dbworkload_path="dbworkload",
+                timeout=dbprofiler.DEFAULT_REPRODUCE_TIMEOUT, steps="run",
+                regenerate=False, run=False, duration=5, concurrency=2,
+            )
+            with mock.patch.object(dbprofiler, "run_command", spy):
+                with contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(stderr):
+                    dbprofiler.run_reproduce(args)
+        self.assertIn("select_customer", stderr.getvalue())
+        self.assertIn("never completed", stderr.getvalue())
+
+    def test_no_credential_reaches_a_workload_command_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = self.kit_dir(tmp, rows=[statement("SELECT id FROM orders LIMIT 1")])
+            calls = self.run_with_spy(kit, "bootstrap,finalize,run")
+        for _, argv, _ in calls:
+            for arg in argv:
+                with self.subTest(arg=arg):
+                    self.assertIsNone(dbprofiler.CREDENTIALED_URL.search(arg))
+                    self.assertNotIn(PASSWORD, arg)
+                    self.assertNotIn(USER, arg)
+
+    def test_the_run_flag_adds_the_run_step(self):
+        self.assertEqual(dbprofiler.selected_steps(None, run=True)[-1], "run")
+        self.assertNotIn("run", dbprofiler.selected_steps(None))
+
+    def test_the_cli_has_the_run_settings(self):
+        args = dbprofiler.build_parser().parse_args(
+            ["reproduce", "--run", "--duration", "60", "--concurrency", "16"])
+        self.assertEqual((args.run, args.duration, args.concurrency), (True, 60, 16))
+
+
+class TestEmittedDriverRunStep(unittest.TestCase):
+    """reproduce.sh's run step, executed with stand-ins for dbworkload and psycopg."""
+
+    def setUp(self):
+        self.bash = shutil.which("bash")
+        if self.bash is None:
+            self.skipTest("bash is not available")
+
+    def drive(self, rows, dbworkload_output):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        tmp = Path(holder.name)
+        kit = tmp / "kit"
+        dbprofiler.write_kit(dbprofiler.build_kit(shop_profile(), statements=rows), kit)
+        fakebin, fakelib = tmp / "bin", tmp / "lib"
+        fakebin.mkdir()
+        (fakelib / "psycopg").mkdir(parents=True)
+        (fakelib / "psycopg" / "__init__.py").write_text("")
+        (tmp / "out.txt").write_text(dbworkload_output)
+        for name, body in (("dbworkload", f'cat "{tmp}/out.txt"\n'), ("psql", "exit 0\n")):
+            path = fakebin / name
+            path.write_text("#!/usr/bin/env bash\n" + body)
+            path.chmod(0o755)
+        env = {
+            "PATH": f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PYTHONPATH": str(fakelib),
+            "PYTHON": shutil.which("python3") or "python3",
+            "DSN": f"postgresql://{HOST}:26257/example-db",
+            "HOME": str(tmp),
+        }
+        return subprocess.run(
+            [self.bash, str(kit / "reproduce.sh"), "--start-at", "run", "--duration", "1"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def test_a_stub_workload_is_refused_before_anything_runs(self):
+        done = self.drive([], DBWORKLOAD_OUTPUT_WITH_OPS)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("WORKLOAD_IS_STUB", done.stderr)
+
+    def test_a_run_that_completes_nothing_fails(self):
+        done = self.drive([statement("SELECT id FROM orders LIMIT 1")],
+                          DBWORKLOAD_OUTPUT_WITHOUT_OPS)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no transaction", done.stderr)
+
+    def test_a_run_with_completed_transactions_passes(self):
+        done = self.drive([statement("SELECT id FROM orders LIMIT 1")],
+                          DBWORKLOAD_OUTPUT_WITH_OPS)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("64,268", done.stdout)
+
+
 # --- continuous integration -------------------------------------------------
 #
 # The integration suite is the only thing in this repository that exercises a
@@ -5440,6 +6192,7 @@ class TestReproduceCliSurface(unittest.TestCase):
 # and keep that from being possible.
 
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yaml"
+CRDB_COMPOSE_FILE = REPO / "docker-compose.cockroach-test.yml"
 
 
 class TestCIWorkflow(unittest.TestCase):
@@ -5535,6 +6288,46 @@ class TestCIWorkflow(unittest.TestCase):
         jobs = self.index_of("jobs:")
         self.assertIn("contents: read", "\n".join(self.lines[:jobs]))
         self.assertNotIn("contents: write", self.text)
+
+    def job_text(self, name):
+        """The lines of one job, from its key to the next job's key."""
+        start = self.index_of(f"  {name}:")
+        end = len(self.lines)
+        for number in range(start + 1, len(self.lines)):
+            if re.match(r"^  [a-z][\w-]*:\s*$", self.lines[number]):
+                end = number
+                break
+        return "\n".join(self.lines[start:end])
+
+    def test_the_reproduction_runs_against_cockroachdb(self):
+        """The half of the tool that writes to a database was only ever
+        exercised with mocked children. This job drives it into a real
+        CockroachDB: schema, load, validate, and a workload run."""
+        job = self.job_text("reproduce")
+        self.assertIn(f"-f {CRDB_COMPOSE_FILE.name} up -d --wait", job)
+        self.assertIn("unittest integration_test.TestReproduceIntoCockroachDB", job)
+
+    def test_the_reproduction_job_cannot_pass_by_skipping(self):
+        job = self.job_text("reproduce").splitlines()
+        gate = next(i for i, line in enumerate(job) if "CRDB_CONFIGURED" in line)
+        suite = next(i for i, line in enumerate(job) if "TestReproduceIntoCockroachDB" in line)
+        self.assertLess(gate, suite)
+
+    def test_the_cockroachdb_server_is_destroyed_even_on_failure(self):
+        job = self.job_text("reproduce").splitlines()
+        teardown = next(i for i, line in enumerate(job) if "down -v" in line)
+        self.assertIn("if: always()", "\n".join(job[teardown - 4:teardown]))
+
+    def test_dbworkload_is_pinned(self):
+        """The run step's output format is parsed; an unpinned dbworkload is how
+        that parser would break without a change here."""
+        self.assertRegex(self.job_text("reproduce"), r"dbworkload\[postgres\]==\d+\.\d+\.\d+")
+
+    def test_the_cockroachdb_compose_file_is_pinned_and_local(self):
+        text = CRDB_COMPOSE_FILE.read_text()
+        self.assertRegex(text, r"image:\s*cockroachdb/cockroach:v\d+\.\d+\.\d+")
+        self.assertIn("127.0.0.1:", text)
+        self.assertIn("healthcheck:", text)
 
     def test_every_action_is_pinned_to_a_major_version(self):
         for match in re.finditer(r"uses:\s*(\S+)", self.text):
