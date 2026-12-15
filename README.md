@@ -61,6 +61,24 @@ is present in the source. CI runs it on every commit.
 - `psql` and `pg_dump` version 16 on `PATH`.
 - A PostgreSQL 16 server, and a role that can read the catalog and statistics views.
 
+## Collecting at a customer site
+
+The person who owns the source database runs **`dbprofiler-collect.py`**, the
+collection-only build: the `postgres` subcommand and its safety audit, without kit
+generation, reproduction, or any code that writes to a database. It is generated
+from `dbprofiler.py` by removing marked regions — every line of it is a line of
+`dbprofiler.py`, in order — committed alongside it, checked current by the unit
+suite, and published with its own checksum and attestation. Its bundle is
+byte-identical to the full tool's from the same source, and `reproduce --bundle`
+takes it from there. [COLLECTING.md](COLLECTING.md) is the runbook to hand them,
+including the least-privilege role.
+
+After changing `dbprofiler.py`, rebuild it:
+
+```bash
+python3 dbprofiler.py --build-collector dbprofiler-collect.py
+```
+
 ## Install
 
 Download the script and its checksum from the
@@ -324,6 +342,13 @@ The kit's own `reproduce.sh` runs the same sequence and applies the same two che
 `run` step.
 
 The target database must already exist; everything inside it is created by the kit.
+
+Each phase connects under its own `application_name`, so the target's statement statistics
+keep building the reproduction apart from verifying it: `dbprofiler-datagen` for the
+schema, load, validation, `ANALYZE`, bootstrap and finalize, and `dbprofiler-verify` for
+the workload run. `--datagen-app-name` and `--verify-app-name` change them; an
+`application_name` in the target URL is used for the build when no flag names one. The
+kit's `reproduce.sh` uses the same two names, with `--datagen-app-name` and `--app-name`.
 
 This is the one part of the tool that writes to a database, and it writes only to the
 target you name. It reuses the same single child-process call site the collector uses, so

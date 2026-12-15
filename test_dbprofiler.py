@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -6031,6 +6032,23 @@ class TestWorkloadStubDetection(unittest.TestCase):
 
 
 class TestReproduceWorkloadSteps(unittest.TestCase):
+    def run_argv(self, **extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = self.kit_dir(tmp)
+            workload = kit / "workload.py"
+            workload.write_text(workload.read_text().replace(
+                "WORKLOAD_IS_STUB = True", "WORKLOAD_IS_STUB = False"))
+            calls = self.run_with_spy(kit, "run", **extra)
+        return next(argv for what, argv, _ in calls if what == "dbworkload" and "run" in argv)
+
+    def test_the_run_is_labelled_verify(self):
+        argv = self.run_argv()
+        self.assertEqual(argv[argv.index("-a") + 1], dbprofiler.VERIFY_APP_NAME)
+
+    def test_the_run_label_can_be_set(self):
+        argv = self.run_argv(verify_app_name="demo-verify")
+        self.assertEqual(argv[argv.index("-a") + 1], "demo-verify")
+
     """bootstrap, finalize and run, driven the way the other steps are."""
 
     def kit_dir(self, tmp, rows=()):
@@ -6874,6 +6892,191 @@ class TestIdentityColumns(unittest.TestCase):
     def test_scaling_moves_the_start(self):
         sql = dbprofiler.build_kit(self.profile(), scale=10, procs=8).files["schema.crdb.sql"]
         self.assertIn("(START WITH 81)", sql)
+
+
+
+class TestApplicationNames(unittest.TestCase):
+    """Building the database and verifying it show up as two applications."""
+
+    def args(self, **extra):
+        values = dict(target_url=f"postgresql://{USER}@{HOST}:26257/example-db",
+                      timeout=dbprofiler.DEFAULT_REPRODUCE_TIMEOUT)
+        values.update(extra)
+        return argparse.Namespace(**values)
+
+    def test_building_the_database_is_labelled_datagen(self):
+        config = dbprofiler.build_target_config(self.args(), env={})
+        self.assertEqual(config.env["PGAPPNAME"], dbprofiler.DATAGEN_APP_NAME)
+
+    def test_an_application_name_in_the_url_is_kept(self):
+        url = f"postgresql://{USER}@{HOST}:26257/example-db?application_name=mine"
+        config = dbprofiler.build_target_config(self.args(target_url=url), env={})
+        self.assertEqual(config.env["PGAPPNAME"], "mine")
+
+    def test_the_flag_wins_over_the_url(self):
+        url = f"postgresql://{USER}@{HOST}:26257/example-db?application_name=mine"
+        config = dbprofiler.build_target_config(
+            self.args(target_url=url, datagen_app_name="demo-load"), env={})
+        self.assertEqual(config.env["PGAPPNAME"], "demo-load")
+
+    def test_the_parser_accepts_both_names(self):
+        ns = dbprofiler.build_parser().parse_args(
+            ["reproduce", "--kit", "k", "--datagen-app-name", "a", "--verify-app-name", "b"])
+        self.assertEqual((ns.datagen_app_name, ns.verify_app_name), ("a", "b"))
+
+    def test_reproduce_sh_labels_each_phase(self):
+        script = dbprofiler.build_kit(kit_profile()).files["reproduce.sh"]
+        self.assertIn(f'DATAGEN_APP_NAME="{dbprofiler.DATAGEN_APP_NAME}"', script)
+        self.assertIn(f'APP_NAME="{dbprofiler.VERIFY_APP_NAME}"', script)
+        self.assertIn('export PGAPPNAME="$DATAGEN_APP_NAME"', script)
+        self.assertIn("--datagen-app-name", script)
+
+
+
+# ---------------------------------------------------------------------------
+# The customer-facing collector: a generated, read-only subset of this file.
+# ---------------------------------------------------------------------------
+
+COLLECTOR = REPO / "dbprofiler-collect.py"
+
+
+def load_collector():
+    # dataclasses resolve annotations through sys.modules while the module loads.
+    spec = importlib.util.spec_from_file_location("dbprofiler_collect", COLLECTOR)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+class TestCollectorBuild(unittest.TestCase):
+    def test_the_committed_collector_is_current(self):
+        """CI fails until the generated file is rebuilt after a change."""
+        self.assertEqual(
+            dbprofiler.collector_source(dbprofiler.own_source()),
+            COLLECTOR.read_text(encoding="utf-8"),
+            "dbprofiler-collect.py is stale: run "
+            "`python3 dbprofiler.py --build-collector dbprofiler-collect.py`",
+        )
+
+    def test_every_collector_line_comes_from_dbprofiler_in_order(self):
+        """A reviewer can confirm the subset mechanically: nothing is added."""
+        source = iter(dbprofiler.own_source().splitlines())
+        for line in COLLECTOR.read_text(encoding="utf-8").splitlines():
+            self.assertTrue(any(line == candidate for candidate in source),
+                            f"not an in-order line of dbprofiler.py: {line!r}")
+
+    def test_the_collector_carries_no_reproduction_code(self):
+        text = COLLECTOR.read_text(encoding="utf-8")
+        # The audit iterators name the prefixes; no constant may be defined.
+        self.assertNotRegex(text, r"(?m)^(EMIT|TARGET_SQL)_\w+ = ")
+        for absent in ("dbworkload", "\\copy",
+                       "def run_generate", "def run_reproduce", "def build_kit",
+                       "collector: exclude", "def collector_source"):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
+
+    def test_its_safety_audit_passes_and_reports_no_write_paths(self):
+        result = subprocess.run([sys.executable, str(COLLECTOR), "--check-safety"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 target SQL constant(s) and 0 emitted template(s)", result.stdout)
+
+    def test_it_offers_only_the_postgres_collector(self):
+        module = load_collector()
+        module.build_parser().parse_args(["postgres", "--output", "x.zip"])
+        for command in ("generate", "reproduce"):
+            with self.subTest(command=command):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.build_parser().parse_args([command])
+
+    def test_the_versions_agree(self):
+        self.assertEqual(load_collector().VERSION, dbprofiler.VERSION)
+
+    def test_unbalanced_markers_are_refused(self):
+        for broken in ("a\n# collector: exclude-begin\nb\n",
+                       "a\n# collector: exclude-end\n",
+                       "# collector: exclude-begin\n# collector: exclude-begin\n"):
+            with self.subTest(broken=broken):
+                with self.assertRaises(ValueError):
+                    dbprofiler.collector_source(broken)
+
+
+class TestCollectorBundleIsIdentical(OrchestrationCase):
+    """The collector and the full tool publish the same bundle from one source."""
+
+    def bundle(self, module, name):
+        output = Path(self.directory.name) / name
+        environment = {dbprofiler.URL_ENV_VAR: URL}
+        with mock.patch.dict("os.environ", environment, clear=True):
+            with mock.patch("subprocess.run", side_effect=FakePostgres()):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(module.main(["postgres", "--output", str(output)]), 0)
+        return self.archive(output)
+
+    def test_every_payload_matches_byte_for_byte(self):
+        full = self.bundle(dbprofiler, "full.zip")
+        collected = self.bundle(load_collector(), "collected.zip")
+        self.assertEqual(sorted(full), sorted(collected))
+        for name in full:
+            if name == "manifest.json":
+                continue  # carries the collection time
+            with self.subTest(name=name):
+                self.assertEqual(full[name], collected[name])
+        strip = lambda raw: {k: v for k, v in json.loads(raw).items() if "collected_at" not in k}
+        self.assertEqual(strip(full["manifest.json"]), strip(collected["manifest.json"]))
+
+
+class TestReleasePublishesTheCollector(unittest.TestCase):
+    def setUp(self):
+        self.text = RELEASE_WORKFLOW.read_text()
+
+    def test_it_is_checksummed_verified_attested_and_uploaded(self):
+        self.assertIn("sha256sum dbprofiler-collect.py > dbprofiler-collect.py.sha256", self.text)
+        self.assertIn("sha256sum -c dbprofiler-collect.py.sha256", self.text)
+        publish = self.text[self.text.index("gh release create"):]
+        self.assertIn("dbprofiler-collect.py dbprofiler-collect.py.sha256", publish)
+        attest = self.text[self.text.index("attest-build-provenance"):]
+        self.assertIn("dbprofiler-collect.py", attest[:400])
+
+    def test_the_release_refuses_a_stale_collector(self):
+        self.assertIn("--build-collector", self.text)
+        self.assertLess(self.text.index("--build-collector"), self.text.index("gh release create"))
+        self.assertNotRegex(self.text, r">>?\s*dbprofiler-collect\.py(?!\.)")
+
+
+
+class TestCountIsMatchedAsAWord(unittest.TestCase):
+    def test_a_table_named_account_is_not_a_count(self):
+        for text in ("REFERENCES ctr.account (account_frn)", "CREATE TABLE s.discount(id INT)",
+                     "SELECT amount_count FROM t"):
+            with self.subTest(text=text):
+                self.assertEqual(dbprofiler.audit_emitted(text), [])
+                self.assertEqual(dbprofiler.audit_target_sql(text), [])
+
+    def test_a_real_count_still_fails(self):
+        for text in ("SELECT count(*) FROM t", "SELECT COUNT (*) FROM t",
+                     "SELECT pg_catalog.count(1) FROM t"):
+            with self.subTest(text=text):
+                self.assertTrue(dbprofiler.audit_emitted(text))
+                self.assertTrue(dbprofiler.audit_target_sql(text))
+
+    def test_a_kit_with_an_account_table_is_written(self):
+        tables = [kit_table("account", [kit_column("id", "bigint", table="account")]),
+                  kit_table("child", [kit_column("id", "bigint", table="child"),
+                                      kit_column("account_id", "bigint", table="child", ordinal=2)])]
+        profile = kit_profile(
+            tables=tables,
+            relationships=[kit_relationship("child", "account", child_columns=("account_id",))],
+            indexes=[kit_index("account", "account_pkey", ["id"], is_primary=True),
+                     kit_index("child", "child_pkey", ["id"], is_primary=True)])
+        with tempfile.TemporaryDirectory() as tmp:
+            dbprofiler.write_kit(dbprofiler.build_kit(profile), Path(tmp) / "kit")
 
 
 if __name__ == "__main__":

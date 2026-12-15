@@ -47,6 +47,7 @@ import dbprofiler
 
 REPO = Path(__file__).resolve().parent
 SCRIPT = REPO / "dbprofiler.py"
+COLLECTOR = REPO / "dbprofiler-collect.py"
 
 TEST_URL_ENV_VAR = "DBPROFILER_POSTGRES_TEST_URL"
 
@@ -498,14 +499,14 @@ def drop_fixtures() -> None:
     execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
 
 
-def run_profiler(output: Path) -> subprocess.CompletedProcess:
+def run_profiler(output: Path, script: Path = SCRIPT) -> subprocess.CompletedProcess:
     """Run the shipped script the way a customer does: as a subprocess, with
     the connection string supplied only through the environment."""
     env = dict(os.environ)
     env[dbprofiler.URL_ENV_VAR] = os.environ[TEST_URL_ENV_VAR]
     env.pop(TEST_URL_ENV_VAR, None)
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "postgres",
+        [sys.executable, str(script), "postgres",
          "--output", str(output), "--schema-include", SCHEMA],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -528,9 +529,10 @@ def setUpModule():
         created = True
         seed_fixtures()
         seed_activity()
-        for name in ("first", "again"):
+        # The third run is the customer-facing collector, against the same source.
+        for name, script in (("first", SCRIPT), ("again", SCRIPT), ("collected", COLLECTOR)):
             output = WORKDIR / f"{name}.zip"
-            done = run_profiler(output)
+            done = run_profiler(output, script)
             if done.returncode != 0:
                 raise AssertionError(
                     f"profiler exited {done.returncode}: "
@@ -1022,6 +1024,35 @@ class TestPublishedStatistics(IntegrationCase):
         self.assertIsNone(self.column("orders", "total")["statistics_target"])
 
 
+@unittest.skipUnless(CONFIGURED, WHY_SKIPPED)
+class TestCollectorAgainstPostgres(IntegrationCase):
+    """dbprofiler-collect.py is what a customer runs; it must see what we see."""
+
+    # Activity counters move between runs by design; everything else may not.
+    STABLE = ("schema.sql", "schema_by_table.sql", "observations/pg_stats.csv",
+              "observations/pg_class.csv", "observations/pg_index.csv",
+              "observations/foreign_keys.csv", "observations/pg_sequence.csv",
+              "observations/pg_stats_ext.csv")
+
+    def test_it_publishes_the_same_entries(self):
+        with zipfile.ZipFile(BUNDLES["collected"]) as collected:
+            self.assertEqual(set(collected.namelist()), set(self.archive.namelist()))
+
+    def test_schema_and_statistics_match_the_full_tool(self):
+        with zipfile.ZipFile(BUNDLES["again"]) as full, \
+                zipfile.ZipFile(BUNDLES["collected"]) as collected:
+            for path in self.STABLE:
+                with self.subTest(path=path):
+                    self.assertEqual(self.stable(full.read(path)), self.stable(collected.read(path)))
+
+    @staticmethod
+    def stable(payload: bytes) -> bytes:
+        # pg_dump 16.10 and later write a fresh random \restrict key into every
+        # dump, so two dumps of one schema differ on that line alone.
+        return b"\n".join(line for line in payload.split(b"\n")
+                          if not line.startswith((b"\\restrict ", b"\\unrestrict ")))
+
+
 class TestColumnDeclarations(IntegrationCase):
     def test_an_identity_column_reports_its_kind(self):
         self.assertEqual(self.column("receipts", "id")["identity"], "always")
@@ -1420,7 +1451,9 @@ class TestReproduceIntoCockroachDB(unittest.TestCase):
         text = (self.kit / "workload.py").read_text()
         self.assertIn("WORKLOAD_IS_STUB = False", text)
         self.assertIn("select_customer", text)
-        self.assertNotIn("COUNT(", text.upper())
+        # The source's own aggregate is transcribed into SHAPES; nothing else in
+        # workload.py may carry a COUNT, which audit_kit_file enforces.
+        self.assertEqual(dbprofiler.audit_kit_file("workload.py", text), [])
 
     def test_the_drafted_workload_completed_transactions(self):
         self.assertIn("transactions completed", self.full.stderr)

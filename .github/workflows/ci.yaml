@@ -28,6 +28,9 @@ jobs:
       - name: Safety audit
         run: python dbprofiler.py --check-safety
 
+      - name: Collector safety audit
+        run: python dbprofiler-collect.py --check-safety
+
       - name: Version
         run: python dbprofiler.py --version
 

@@ -275,17 +275,51 @@ def iter_emit_constants():
             yield name, value
 
 
+# COUNT as a function call, as a whole word: `count(*)` and `pg_catalog.count(`
+# match; `account (` and `discount(` do not.
+COUNT_CALL = re.compile(r"\bCOUNT\s*\(", re.IGNORECASE)
+
+
 def audit_emitted(text: str) -> list[str]:
     """Return every safety violation in one emitted-file template."""
     violations = []
     if CREDENTIALED_URL.search(text):
         violations.append("contains a credentialed connection URL")
     # A generated script must not teach a scan over a table it just loaded.
-    if "COUNT(" in " ".join(text.split()).upper().replace(" (", "("):
+    if COUNT_CALL.search(text):
         violations.append("contains forbidden token 'COUNT('")
     return violations
 
 
+def iter_target_sql_constants():
+    """Yield (name, sql) for every module-level TARGET_SQL_* constant."""
+    for name, value in sorted(globals().items()):
+        if name.startswith("TARGET_SQL_") and isinstance(value, str):
+            yield name, value
+
+
+def audit_target_sql(sql: str) -> list:
+    """Return every safety violation in one target-side statement.
+
+    A different rule from audit_sql(), because these address a reproduction the
+    operator built rather than a source this tool was pointed at. Refreshing
+    that target's planner statistics is the right thing to do and is allowed.
+    Scanning a table still is not -- a loaded reproduction can be very large,
+    and nothing here needs a row count -- and neither is computing statistics
+    that the source did not have.
+    """
+    violations = []
+    normalized = " ".join(sql.split()).upper()
+    if COUNT_CALL.search(sql):
+        violations.append("contains forbidden token 'COUNT('")
+    if "CREATE STATISTICS" in normalized:
+        violations.append("contains forbidden token 'CREATE STATISTICS'")
+    if CREDENTIALED_URL.search(sql):
+        violations.append("contains a credentialed connection URL")
+    return violations
+
+
+# collector: exclude-begin
 def audit_kit_file(name: str, text: str) -> list[str]:
     """Return every safety violation in one file a generated kit contains.
 
@@ -309,6 +343,9 @@ def audit_kit_file(name: str, text: str) -> list[str]:
             lines[start:end] = ["SHAPES = ()\n"]
             break
     return audit_emitted("".join(lines))
+
+
+# collector: exclude-end
 
 
 def own_source() -> str:
@@ -1006,7 +1043,9 @@ class PostgresConfig:
     schema_exclude: tuple[str, ...] = ()
     psql_path: str = "psql"
     pg_dump_path: str = "pg_dump"
+    # collector: exclude-begin
     dbworkload_path: str = "dbworkload"
+    # collector: exclude-end
     timeout: int = DEFAULT_TIMEOUT_SECONDS
 
     def __repr__(self) -> str:
@@ -3458,6 +3497,7 @@ def write_bundle(destination, payloads, manifest: Manifest) -> Path:
     return destination
 
 
+# collector: exclude-begin
 # ---------------------------------------------------------------------------
 # Kit generation
 # ---------------------------------------------------------------------------
@@ -4846,7 +4886,10 @@ CONCURRENCY=32
 DURATION=300
 DELAY_STATS=30
 RAMP=0
-APP_NAME="baseline"
+# application_name per phase, so the target's statement statistics separate
+# building the database (everything up to refresh) from verifying it (run).
+DATAGEN_APP_NAME="@@DATAGEN_APP_NAME@@"
+APP_NAME="@@VERIFY_APP_NAME@@"
 WORKLOAD_ARGS='{}'
 
 START_AT=""
@@ -4882,7 +4925,8 @@ Usage: ${0##*/} [options]
   --duration N          Run duration in seconds (default: $DURATION)
   --delay-stats N       Seconds of warmup excluded from stats (default: $DELAY_STATS)
   --ramp N              Ramp-up seconds (default: $RAMP)
-  --app-name NAME       Run label (default: $APP_NAME)
+  --datagen-app-name NAME  application_name while building (default: $DATAGEN_APP_NAME)
+  --app-name NAME       application_name for the run step (default: $APP_NAME)
   --workload-args JSON  --args payload for dbworkload
 
   --start-at STEP       Begin at STEP instead of the first
@@ -4908,6 +4952,7 @@ while [[ $# -gt 0 ]]; do
     --delay-stats)       DELAY_STATS="$2"; shift 2 ;;
     --ramp|-r)           RAMP="$2"; shift 2 ;;
     --app-name|-a)       APP_NAME="$2"; shift 2 ;;
+    --datagen-app-name)  DATAGEN_APP_NAME="$2"; shift 2 ;;
     --workload-args)     WORKLOAD_ARGS="$2"; shift 2 ;;
     --start-at)          START_AT="$2"; shift 2 ;;
     --stop-after)        STOP_AFTER="$2"; shift 2 ;;
@@ -4922,6 +4967,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 KIT="$(cd -- "$KIT" && pwd)"
+# Every psql below, and workload.py's bootstrap and finalize, connect as the
+# datagen application; the run step names itself with -a.
+export PGAPPNAME="$DATAGEN_APP_NAME"
 [[ -n "$CSV_DIR" ]] || CSV_DIR="$KIT/csv"
 # dbworkload runs from the kit directory, so a relative --csv-dir is anchored here.
 case "$CSV_DIR" in /*) ;; *) CSV_DIR="$PWD/$CSV_DIR" ;; esac
@@ -5987,7 +6035,7 @@ def _draft_excerpt(text: str) -> str:
     text of those is withheld rather than quoted.
     """
     flat = " ".join(text.split())
-    if CREDENTIALED_URL.search(flat) or "COUNT(" in flat.upper().replace(" (", "("):
+    if CREDENTIALED_URL.search(flat) or COUNT_CALL.search(flat):
         return "(statement text withheld)"
     if len(flat) > DRAFT_EXCERPT_CHARS:
         flat = flat[: DRAFT_EXCERPT_CHARS - 3] + "..."
@@ -6482,6 +6530,8 @@ def build_kit(
         "DEFAULT_DSN": target_dsn(target_url)[0] if target_url else "",
         "TARGET_ENV": TARGET_URL_ENV_VAR,
         "TOOL_VERSION": VERSION,
+        "DATAGEN_APP_NAME": DATAGEN_APP_NAME,
+        "VERIFY_APP_NAME": VERIFY_APP_NAME,
     }
 
     entries = (
@@ -6756,33 +6806,6 @@ REPRODUCE_STEPS = (
 PSQL_SCRIPT_ARGS = ("-X", "-w", "-v", "ON_ERROR_STOP=1")
 
 
-def iter_target_sql_constants():
-    """Yield (name, sql) for every module-level TARGET_SQL_* constant."""
-    for name, value in sorted(globals().items()):
-        if name.startswith("TARGET_SQL_") and isinstance(value, str):
-            yield name, value
-
-
-def audit_target_sql(sql: str) -> list:
-    """Return every safety violation in one target-side statement.
-
-    A different rule from audit_sql(), because these address a reproduction the
-    operator built rather than a source this tool was pointed at. Refreshing
-    that target's planner statistics is the right thing to do and is allowed.
-    Scanning a table still is not -- a loaded reproduction can be very large,
-    and nothing here needs a row count -- and neither is computing statistics
-    that the source did not have.
-    """
-    violations = []
-    normalized = " ".join(sql.split()).upper().replace(" (", "(")
-    for token in ("COUNT(", "CREATE STATISTICS"):
-        if token in normalized:
-            violations.append(f"contains forbidden token {token!r}")
-    if CREDENTIALED_URL.search(sql):
-        violations.append("contains a credentialed connection URL")
-    return violations
-
-
 def build_target_config(args, env: dict | None = None) -> PostgresConfig:
     """Validate the target URL into a PostgresConfig.
 
@@ -6799,8 +6822,13 @@ def build_target_config(args, env: dict | None = None) -> PostgresConfig:
     timeout = getattr(args, "timeout", DEFAULT_REPRODUCE_TIMEOUT)
     if timeout <= 0:
         raise ConfigError("--timeout must be a positive number of seconds")
+    libpq = parse_connection_url(url)
+    # An explicit flag wins, then an application_name in the URL, then ours.
+    libpq["PGAPPNAME"] = (
+        getattr(args, "datagen_app_name", None) or libpq.get("PGAPPNAME") or DATAGEN_APP_NAME
+    )
     return PostgresConfig(
-        env=parse_connection_url(url),
+        env=libpq,
         output=Path("."),
         psql_path=getattr(args, "psql_path", "psql"),
         dbworkload_path=getattr(args, "dbworkload_path", "dbworkload"),
@@ -6992,6 +7020,13 @@ def _reproduce_analyze(manifest: dict, config: PostgresConfig) -> None:
 WORKLOAD_STEPS = ("bootstrap", "finalize", "run")
 
 DEFAULT_RUN_DURATION = 300
+
+# application_name for each phase against a target, so the database's own
+# statement statistics separate building the reproduction from exercising it:
+# schema, load, validation, ANALYZE, bootstrap and finalize are one; the
+# workload run that verifies the result is the other.
+DATAGEN_APP_NAME = "dbprofiler-datagen"
+VERIFY_APP_NAME = "dbprofiler-verify"
 DEFAULT_RUN_CONCURRENCY = 32
 
 # The flag a workload.py sets to say loop() does real work. A kit generated
@@ -7137,7 +7172,7 @@ def _reproduce_run(kit: Path, manifest: dict, config: PostgresConfig, args) -> N
             "--driver", "postgres",
             "-c", str(concurrency),
             "-d", str(duration),
-            "-a", "dbprofiler",
+            "-a", getattr(args, "verify_app_name", None) or VERIFY_APP_NAME,
         ],
         dataclasses.replace(child, timeout=max(config.timeout, duration + 600)),
         "dbworkload",
@@ -7231,6 +7266,52 @@ def run_reproduce(args) -> int:
     progress("done")
     print(kit)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Collector build
+# ---------------------------------------------------------------------------
+# dbprofiler-collect.py is what a customer runs against their source: this file
+# with every line between the markers below removed -- kit generation,
+# reproduction, the subcommands that reach them, and this builder. Nothing is
+# added, so each of its lines is a line of this file, in order, and a reviewer
+# who has read this file has read it. It is generated, committed, and checked
+# current by the unit suite; edit this file and rebuild, never the output.
+
+COLLECTOR_NAME = "dbprofiler-collect.py"
+COLLECTOR_EXCLUDE_BEGIN = "# collector: exclude-begin"
+COLLECTOR_EXCLUDE_END = "# collector: exclude-end"
+
+
+def collector_source(source: str) -> str:
+    """The collector's text: source minus every marked region. Raises on bad markers."""
+    kept, excluding = [], False
+    for number, line in enumerate(source.splitlines(keepends=True), 1):
+        marker = line.strip()
+        if marker == COLLECTOR_EXCLUDE_BEGIN:
+            if excluding:
+                raise ValueError(f"line {number}: exclude-begin inside an excluded region")
+            excluding = True
+        elif marker == COLLECTOR_EXCLUDE_END:
+            if not excluding:
+                raise ValueError(f"line {number}: exclude-end without an exclude-begin")
+            excluding = False
+        elif not excluding:
+            kept.append(line)
+    if excluding:
+        raise ValueError("an excluded region is never closed")
+    text = "".join(kept)
+    compile(text, COLLECTOR_NAME, "exec")
+    return text
+
+
+def build_collector(path: str) -> int:
+    Path(path).write_text(collector_source(own_source()), encoding="utf-8")
+    print(path)
+    return 0
+
+
+# collector: exclude-end
 
 
 # ---------------------------------------------------------------------------
@@ -7354,6 +7435,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="audit this file's own SQL against the safety boundary and exit",
     )
 
+    # collector: exclude-begin
+    parser.add_argument(
+        "--build-collector",
+        metavar="PATH",
+        help=f"write the customer-facing collector ({COLLECTOR_NAME}) to PATH and exit",
+    )
+    # collector: exclude-end
+
     # Not required: --check-safety and --version are valid without a subcommand.
     subparsers = parser.add_subparsers(dest="command", metavar="SOURCE")
 
@@ -7411,6 +7500,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"per-command timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS})",
     )
 
+    # collector: exclude-begin
     generate = subparsers.add_parser(
         "generate",
         help="build a dbworkload generation kit from a bundle",
@@ -7560,6 +7650,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"workers for the run step (default: {DEFAULT_RUN_CONCURRENCY})",
     )
     reproduce.add_argument(
+        "--datagen-app-name", metavar="NAME",
+        help="application_name for building the target: schema, load, validate, "
+             f"analyze (default: the URL's application_name, else {DATAGEN_APP_NAME})",
+    )
+    reproduce.add_argument(
+        "--verify-app-name", metavar="NAME",
+        help=f"application_name for the workload run (default: {VERIFY_APP_NAME})",
+    )
+    reproduce.add_argument(
         "--regenerate",
         action="store_true",
         help="rebuild the TSV files even if the kit's csv directory is populated",
@@ -7583,6 +7682,7 @@ def build_parser() -> argparse.ArgumentParser:
             "is not a catalog query; the collector's timeout would abort one"
         ),
     )
+    # collector: exclude-end
 
     return parser
 
@@ -7594,12 +7694,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_safety:
         return check_safety()
 
-    if args.command in ("postgres", "generate", "reproduce"):
-        runner = {
-            "postgres": run_postgres,
-            "generate": run_generate,
-            "reproduce": run_reproduce,
-        }[args.command]
+    runners = {"postgres": run_postgres}
+    # collector: exclude-begin
+    if args.build_collector:
+        return build_collector(args.build_collector)
+    runners.update(generate=run_generate, reproduce=run_reproduce)
+    # collector: exclude-end
+
+    if args.command in runners:
+        runner = runners[args.command]
         try:
             return runner(args)
         except DbprofilerError as error:
