@@ -50,8 +50,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import contextlib
 import csv
+import dataclasses
 import datetime
 import hashlib
 import io
@@ -59,6 +61,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -272,15 +275,77 @@ def iter_emit_constants():
             yield name, value
 
 
+# COUNT as a function call, as a whole word: `count(*)` and `pg_catalog.count(`
+# match; `account (` and `discount(` do not.
+COUNT_CALL = re.compile(r"\bCOUNT\s*\(", re.IGNORECASE)
+
+
 def audit_emitted(text: str) -> list[str]:
     """Return every safety violation in one emitted-file template."""
     violations = []
     if CREDENTIALED_URL.search(text):
         violations.append("contains a credentialed connection URL")
     # A generated script must not teach a scan over a table it just loaded.
-    if "COUNT(" in " ".join(text.split()).upper().replace(" (", "("):
+    if COUNT_CALL.search(text):
         violations.append("contains forbidden token 'COUNT('")
     return violations
+
+
+def iter_target_sql_constants():
+    """Yield (name, sql) for every module-level TARGET_SQL_* constant."""
+    for name, value in sorted(globals().items()):
+        if name.startswith("TARGET_SQL_") and isinstance(value, str):
+            yield name, value
+
+
+def audit_target_sql(sql: str) -> list:
+    """Return every safety violation in one target-side statement.
+
+    A different rule from audit_sql(), because these address a reproduction the
+    operator built rather than a source this tool was pointed at. Refreshing
+    that target's planner statistics is the right thing to do and is allowed.
+    Scanning a table still is not -- a loaded reproduction can be very large,
+    and nothing here needs a row count -- and neither is computing statistics
+    that the source did not have.
+    """
+    violations = []
+    normalized = " ".join(sql.split()).upper()
+    if COUNT_CALL.search(sql):
+        violations.append("contains forbidden token 'COUNT('")
+    if "CREATE STATISTICS" in normalized:
+        violations.append("contains forbidden token 'CREATE STATISTICS'")
+    if CREDENTIALED_URL.search(sql):
+        violations.append("contains a credentialed connection URL")
+    return violations
+
+
+# collector: exclude-begin
+def audit_kit_file(name: str, text: str) -> list[str]:
+    """Return every safety violation in one file a generated kit contains.
+
+    The same rules as audit_emitted, with one exception: workload.py's SHAPES
+    are the source application's own statements, transcribed verbatim, and an
+    aggregate among them reproduces what the source ran rather than teaching a
+    scan the kit invented. So in workload.py, and only inside the SHAPES
+    literal, a COUNT is allowed; anywhere else in that file it is not.
+    """
+    if name != "workload.py":
+        return audit_emitted(text)
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as error:
+        return [f"does not parse: {error.msg}"]
+    lines = text.splitlines(keepends=True)
+    for node in tree.body:
+        target = getattr(node, "target", None) or (getattr(node, "targets", None) or [None])[0]
+        if getattr(target, "id", None) == "SHAPES":
+            start, end = node.lineno - 1, node.end_lineno
+            lines[start:end] = ["SHAPES = ()\n"]
+            break
+    return audit_emitted("".join(lines))
+
+
+# collector: exclude-end
 
 
 def own_source() -> str:
@@ -813,6 +878,10 @@ class FanOut:
     basis: str  # "single_column" | "extended_statistics" | "composite"
     mean: float | None = None
     p99: float | None = None
+    # Referencing child rows over every parent row, childless parents included.
+    # It needs no distinct count, so it is the floor under `mean`: n_distinct is
+    # sampled and undercounts a skewed key, which pushes `mean` high.
+    parent_mean: float | None = None
 
 
 @dataclass(frozen=True)
@@ -974,7 +1043,9 @@ class PostgresConfig:
     schema_exclude: tuple[str, ...] = ()
     psql_path: str = "psql"
     pg_dump_path: str = "pg_dump"
+    # collector: exclude-begin
     dbworkload_path: str = "dbworkload"
+    # collector: exclude-end
     timeout: int = DEFAULT_TIMEOUT_SECONDS
 
     def __repr__(self) -> str:
@@ -1163,7 +1234,7 @@ def redact_error(text: str | None, env: dict[str, str] | None = None) -> str:
     return redacted.strip()
 
 
-def run_command(argv: list[str], config: PostgresConfig, what: str) -> str:
+def run_command(argv: list[str], config: PostgresConfig, what: str, cwd=None) -> str:
     """Run one child process and return its stdout.
 
     The single subprocess call site in this file; audit_subprocess_usage()
@@ -1174,6 +1245,7 @@ def run_command(argv: list[str], config: PostgresConfig, what: str) -> str:
         completed = subprocess.run(
             argv,
             env=env,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -2353,8 +2425,27 @@ def estimate_fan_out(fk, row_counts, stats, extended) -> FanOut:
     """
     child_rows = row_counts.get((fk.child_schema, fk.child_table), 0.0)
     if len(fk.child_columns) > 1:
-        return composite_fan_out(fk, child_rows, stats, extended)
-    return single_column_fan_out(fk, child_rows, stats)
+        fan_out = composite_fan_out(fk, child_rows, stats, extended)
+    else:
+        fan_out = single_column_fan_out(fk, child_rows, stats)
+    parent_rows = row_counts.get((fk.parent_schema, fk.parent_table), 0.0)
+    if fan_out.status != FAN_OUT_ESTIMATED or not parent_rows or fan_out.mean is None:
+        return fan_out
+    # mean is referencing rows over distinct referenced values, so the
+    # referencing count is recoverable from it without a second null rule.
+    distinct = resolve_distinct_for(fk, child_rows, stats, extended)
+    if not distinct:
+        return fan_out
+    return dataclasses.replace(fan_out, parent_mean=fan_out.mean * distinct / parent_rows)
+
+
+def resolve_distinct_for(fk, child_rows, stats, extended) -> float | None:
+    """The distinct count estimate_fan_out divided by, for this key."""
+    if len(fk.child_columns) > 1:
+        key = (fk.child_schema, fk.child_table, frozenset(fk.child_columns))
+        return resolve_distinct(extended[key], child_rows) if key in extended else None
+    statistic = stats.get((fk.child_schema, fk.child_table, fk.child_columns[0]))
+    return resolve_distinct(statistic.n_distinct, child_rows) if statistic else None
 
 
 def single_column_fan_out(fk, child_rows, stats) -> FanOut:
@@ -3406,6 +3497,7 @@ def write_bundle(destination, payloads, manifest: Manifest) -> Path:
     return destination
 
 
+# collector: exclude-begin
 # ---------------------------------------------------------------------------
 # Kit generation
 # ---------------------------------------------------------------------------
@@ -3435,6 +3527,7 @@ def write_bundle(destination, payloads, manifest: Manifest) -> Path:
 KIT_YAML = "{schema}.yaml"
 KIT_GEN_YAML = "gen_yaml.py"
 KIT_KEYS = "keys.py"
+KIT_DISTRIBUTIONS = "distributions.py"
 KIT_WORKLOAD = "workload.py"
 KIT_GEN_IMPORT = "gen_import.py"
 KIT_REPRODUCE = "reproduce.sh"
@@ -3581,6 +3674,40 @@ def read_bundle_profile(path: Path) -> dict:
     return profile
 
 
+def read_bundle_statements(path: Path) -> list:
+    """Return the statement counters a bundle carries, or [] if it has none.
+
+    The one place generate reads past profile.json. The statement text exists
+    only in observations/pg_stat_statements.csv -- the contract normalizes the
+    catalog, not the workload -- and the draft workload has nothing else to be
+    transcribed from. It is verified against the manifest exactly as the profile
+    is, and a bundle collected without pg_stat_statements simply has no entry.
+    """
+    manifest = json.loads(_bundle_entry(path, BUNDLE_MANIFEST))
+    listed = [
+        entry for entry in manifest.get("payloads", ())
+        if entry.get("path") == OBSERVATION_STATEMENTS
+    ]
+    if not listed:
+        return []
+    raw = _bundle_entry(path, OBSERVATION_STATEMENTS)
+    if hashlib.sha256(raw).hexdigest() != listed[0].get("sha256"):
+        raise BundleError(
+            f"{OBSERVATION_STATEMENTS} does not match its manifest checksum; "
+            "the bundle is corrupt or was modified after publication"
+        )
+    rows = []
+    for row in csv.DictReader(io.StringIO(raw.decode("utf-8"))):
+        try:
+            calls = int(float(row.get("calls") or 0))
+            total = float(row.get("total_exec_time") or 0.0)
+        except ValueError:
+            continue
+        rows.append({"query_text": row.get("query_text") or "", "calls": calls,
+                     "total_exec_time": total})
+    return rows
+
+
 def target_dsn(url: str) -> tuple[str, bool]:
     """Validate a target URL and strip anything secret from it.
 
@@ -3709,6 +3836,101 @@ def _readable_weight(weight: float) -> float:
     return rounded
 
 
+_PG_TIMESTAMP = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?"
+    r"(?:([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)?$"
+)
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def _pg_timestamp_micros(text: str) -> int | None:
+    """Microseconds since the epoch for a PostgreSQL timestamp literal, or None."""
+    match = _PG_TIMESTAMP.match(str(text).strip())
+    if not match:
+        return None
+    year, month, day, hour, minute, second, fraction, sign, oh, om, osec = match.groups()
+    try:
+        moment = datetime.datetime(
+            int(year), int(month), int(day), int(hour), int(minute), int(second),
+            int((fraction or "0").ljust(6, "0")), tzinfo=datetime.timezone.utc,
+        )
+    except ValueError:
+        return None
+    if sign:
+        offset = datetime.timedelta(hours=int(oh), minutes=int(om or 0), seconds=int(osec or 0))
+        moment -= offset if sign == "+" else -offset
+    return (moment - _EPOCH) // datetime.timedelta(microseconds=1)
+
+
+def _distribution_kind(data_type: str, has_values: bool) -> str | None:
+    if data_type.endswith("[]"):
+        return None
+    if data_type in _INTEGER_BITS or data_type.startswith("int"):
+        return "int"
+    if data_type.startswith(("numeric", "decimal", "real", "double")):
+        return "float"
+    if data_type.startswith("timestamp"):
+        return "timestamptz" if "with time zone" in data_type or data_type == "timestamptz" \
+            else "timestamp"
+    if data_type == "date":
+        return "date"
+    # A text histogram is a list of literal values. Drawing from it is right
+    # for the tail of an enumerable column, wrong for free text with no
+    # most-common values at all, which keeps the width-shaped string generator.
+    if has_values and data_type.startswith(_TEXT_TYPES):
+        return "text"
+    return None
+
+
+def _distribution_bounds(kind: str, bounds) -> list | None:
+    parsed = []
+    try:
+        for bound in bounds:
+            if kind == "int":
+                text = str(bound)
+                parsed.append(int(text) if text.lstrip("-").isdigit() else int(float(text)))
+            elif kind == "float":
+                parsed.append(float(bound))
+            elif kind in ("timestamp", "timestamptz"):
+                micros = _pg_timestamp_micros(bound)
+                if micros is None:
+                    return None
+                parsed.append(micros)
+            elif kind == "date":
+                parsed.append(datetime.date.fromisoformat(str(bound)[:10]).toordinal())
+            else:
+                parsed.append(str(bound))
+    except (TypeError, ValueError):
+        return None  # infinity, BC dates and the like: fall back to the window
+    return parsed
+
+
+def _distribution_args(column: dict, data_type: str, values, freqs) -> dict | None:
+    """Arguments for distributions.py, or None when the column has no histogram."""
+    bounds = list(column.get("histogram_bounds") or ())
+    kind = _distribution_kind(data_type, bool(values))
+    if kind is None or len(bounds) < 2:
+        return None
+    parsed = _distribution_bounds(kind, bounds)
+    if parsed is None:
+        return None
+    args: dict = {"path": KIT_DISTRIBUTIONS, "kind": kind}
+    share = 0.0
+    if values:
+        total = sum(float(f) for f in freqs) or 1.0
+        args["mcv"] = [str(v) for v in values]
+        args["mcv_weights"] = [_readable_weight(float(f) / total) for f in freqs]
+        non_null = 1.0 - float(column.get("null_fraction") or 0.0)
+        share = min(1.0, sum(float(f) for f in freqs) / non_null) if non_null > 0 else 1.0
+    args["mcv_share"] = round(share, 8)
+    args["bounds"] = parsed
+    if kind == "float":
+        _, scale = _declared_size(data_type)
+        if scale is not None:
+            args["round"] = scale
+    return args
+
+
 def column_generator(column: dict) -> tuple[str, dict]:
     """Map one profiled column to a dbworkload generator and its arguments.
 
@@ -3726,6 +3948,14 @@ def column_generator(column: dict) -> tuple[str, dict]:
 
     values = list(column.get("most_common_values") or ())
     freqs = list(column.get("most_common_freqs") or ())
+
+    # A histogram describes the values the most-common list leaves out, so a
+    # column with one is drawn from both: the listed values at their own
+    # frequencies, everything else from the equi-depth buckets.
+    distribution = _distribution_args(column, data_type, values, freqs)
+    if distribution:
+        args.update(distribution)
+        return "custom", args
 
     # A column PostgreSQL could enumerate is reproduced by enumeration, whatever
     # its declared type: the frequencies are the most specific thing known about
@@ -3923,7 +4153,104 @@ def _yaml_list(values) -> str:
     return "[" + ", ".join(_yaml_scalar(v) for v in values) + "]"
 
 
-def render_kit_yaml(schema: str, tables, order, scale: int, procs: int) -> str:
+def _key_kind(column: dict) -> str | None:
+    data_type = str(column.get("data_type", "")).strip().lower()
+    if data_type in _INTEGER_BITS or data_type in ("smallint", "integer", "bigint"):
+        return "int"
+    if data_type == "uuid":
+        return "uuid"
+    if data_type.startswith(_TEXT_TYPES):
+        return "text"
+    return None
+
+
+def key_plan(tables, indexes, relationships, scale: int, procs: int) -> tuple[dict, list]:
+    """Which columns keys.py generates, and how. Returns (plan, unsupported).
+
+    plan maps (table, column) to the custom-generator arguments for keys.py:
+    single-column primary keys and unique columns become keys, and single-column
+    foreign keys onto one of those become references. unsupported names, in
+    words, every key this leaves to independent generation -- composite keys,
+    unsupported types, references to a column that is not itself generated --
+    so the gap is stated rather than discovered as a failed load.
+    """
+    by_table = {t["name"]: t for t in tables}
+    rows = {name: scaled_row_count(t.get("row_count_estimate"), scale, procs)
+            for name, t in by_table.items()}
+
+    def column(table, name):
+        for candidate in (by_table.get(table) or {}).get("columns", ()):
+            if candidate["name"] == name:
+                return candidate
+        return None
+
+    def base(table, name, col, kind, role):
+        seed = _stable_seed(col)
+        args = {"path": KIT_KEYS, "seed": seed, "key_seed": seed, "role": role,
+                "table": table, "kind": kind, "rows": rows[table], "procs": procs}
+        if kind == "text":
+            declared, _ = _declared_size(str(col.get("data_type", "")).lower())
+            args["width"] = int(col.get("avg_width_bytes") or 0)
+            args["max_len"] = int(declared or 0)
+        return args
+
+    unique, unsupported = set(), []
+    for index in indexes:
+        if not (index.get("is_primary") or index.get("is_unique")) or index.get("table") not in rows:
+            continue
+        if index.get("is_partial") or index.get("has_expressions"):
+            continue  # schema.crdb.sql leaves these out, so they constrain nothing
+        names = [c["name"] for c in index.get("columns", ()) if c.get("is_key", True)]
+        if len(names) == 1 and names[0]:
+            unique.add((index["table"], names[0]))
+        elif index.get("is_primary"):
+            unsupported.append(
+                f"`{index['table']}` has a composite primary key ({', '.join(names)})")
+
+    plan: dict = {}
+    for table, name in sorted(unique):
+        col = column(table, name)
+        kind = _key_kind(col) if col else None
+        if kind is None:
+            if col:
+                unsupported.append(f"`{table}.{name}` is a unique key of type {col['data_type']}")
+            continue
+        plan[(table, name)] = base(table, name, col, kind, "key")
+
+    for rel in relationships:
+        child, parent = rel.get("child_table"), rel.get("parent_table")
+        child_cols, parent_cols = rel.get("child_columns") or (), rel.get("parent_columns") or ()
+        label = f"`{child}.{','.join(child_cols)}` -> `{parent}.{','.join(parent_cols)}`"
+        if len(child_cols) != 1:
+            unsupported.append(f"{label} is a composite foreign key")
+            continue
+        parent_key = plan.get((parent, parent_cols[0]))
+        col = column(child, child_cols[0])
+        if not parent_key or parent_key["role"] != "key" or col is None or child not in rows:
+            unsupported.append(f"{label} references a column keys.py does not generate")
+            continue
+        role = "ref_unique" if (child, child_cols[0]) in unique else "ref"
+        args = base(child, child_cols[0], col, parent_key["kind"], role)
+        args.pop("width", None)
+        args.pop("max_len", None)
+        args["parent_table"], args["parent_rows"] = parent, rows[parent]
+        for key in ("width", "max_len"):
+            if key in parent_key:
+                args[key] = parent_key[key]
+        null_fraction = float(col.get("null_fraction") or 0.0)
+        if null_fraction:
+            args["null_pct"] = round(null_fraction, 8)
+        freqs = [float(f) for f in (col.get("most_common_freqs") or ())][: rows[parent]]
+        if role == "ref" and freqs:
+            total = sum(freqs)
+            args["mcv_weights"] = [_readable_weight(f / total) for f in freqs]
+            non_null = 1.0 - null_fraction
+            args["mcv_share"] = round(min(1.0, total / non_null) if non_null > 0 else 1.0, 8)
+        plan[(child, child_cols[0])] = args
+    return plan, unsupported
+
+
+def render_kit_yaml(schema: str, tables, order, scale: int, procs: int, plan=None) -> str:
     """Render the dbworkload generation definition."""
     by_name = {t["name"]: t for t in tables}
     lines = [
@@ -3948,7 +4275,10 @@ def render_kit_yaml(schema: str, tables, order, scale: int, procs: int) -> str:
         lines.append(f"  - count: {count}")
         lines.append("    columns:")
         for column in sorted(table.get("columns", ()), key=lambda c: c.get("ordinal", 0)):
-            kind, args = column_generator(column)
+            if plan and (name, column["name"]) in plan:
+                kind, args = "custom", plan[(name, column["name"])]
+            else:
+                kind, args = column_generator(column)
             lines.append(f"        {column['name']}:")
             lines.append(f"          type: {kind}")
             lines.append("          args:")
@@ -4021,82 +4351,189 @@ if __name__ == "__main__":
 '''
 
 
-EMIT_KEYS = '''\
-"""Custom generator for keys that have to agree across tables.
+EMIT_DISTRIBUTIONS = '''\
+"""Draw a column's values the way the source's statistics describe them.
 
-    THIS FILE IS A STUB. TODO: implement, or delete it and remove the
-    `type: custom` entries that point here.
+Generated by dbprofiler; regenerate rather than edit. The generation definition
+points `type: custom` entries here, and dbworkload resolves the path against
+the directory it runs in -- reproduce.sh runs it from the kit directory.
 
-dbprofiler derives each column independently, because that is all per-column
-statistics support. Any column whose value must match a value in another table
--- a primary key a child references, a composite key whose parts are shared, an
-identifier embedded in a second column's text -- cannot come from that and is
-left to this file.
+PostgreSQL describes a column in two parts. The most-common values, each with
+its frequency, and an equi-depth histogram over everything else: every bucket
+between two adjacent bounds holds the same share of those remaining rows, so a
+narrow bucket is a dense one. This draws from both -- a listed value with
+probability mcv_share, otherwise a bucket chosen uniformly and a value uniform
+within it -- which keeps skew, range and the long tail a single min/max window
+would flatten.
 
-The pattern that works
-----------------------
-dbworkload expands a yaml `seed` into one sub-seed per generation process, so
-two columns in two tables that share a seed and are generated with the same -x
-receive the same sub-seed in the same process. Make every value a pure function
-of (sub-seed, row ordinal). Then nothing has to be materialised and no column
-needs to know what another emitted, and each process's key space stays disjoint
-from the others' -- which is what keeps the primary keys unique once the
-per-process chunks are concatenated.
-
-The consequence is that -x is part of the data definition. Whatever value the
-yaml was generated with, use it for the whole file and keep PROCS equal to it.
-
-Wiring it up
-------------
-Reference this module from the yaml:
-
-    some_column:
-      type: custom
-      args:
-        path: "/absolute/path/to/keys.py"
-        kind: "<whatever this generator should emit>"
-        seed: <the same seed for every column in one key space>
-
-dbworkload derives the class name from the file name. "keys.py" resolves to
-`Keys` under every version; a module name containing an underscore does not --
-older releases capitalize the whole name and newer ones capitalize each part,
-so such a module needs both spellings bound to the one class.
-
-Foreign keys in this bundle, with the fan-out each one has to reproduce:
-
-@@FAN_OUT@@
+Arguments, all from the generation definition:
+    kind         int | float | date | timestamp | timestamptz | text
+    bounds       histogram bounds, ascending; dates as ordinals, timestamps as
+                 microseconds since the epoch
+    mcv          most-common values, verbatim
+    mcv_weights  their relative frequencies
+    mcv_share    the fraction of non-null rows that hold one of them
+    null_pct     the fraction of rows that are null, emitted as ""
+    round        decimal places for float
 """
 
 from __future__ import annotations
 
+import datetime
+import itertools
+import random
 
-class Keys:
-    """One instance per column per generation process."""
+_round = round
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
-    def __init__(self, kind: str, seed: float):
+
+class Distributions:
+    def __init__(self, seed=0, kind="int", bounds=(), mcv=(), mcv_weights=(),
+                 mcv_share=0.0, null_pct=0.0, round=None, array=0):
+        self.rng = random.Random(seed)
         self.kind = kind
-        self.seed = seed
-        # TODO: derive this process's index from `seed` if the key space is
-        # global rather than per-process, and set up whatever the `kind`
-        # requires.
-        self.ordinal = 0
-
-    def __next__(self) -> str:
-        self.ordinal += 1
-        # TODO: return a value that is a pure function of (self.seed,
-        # self.ordinal), so a second table asking for the same kind with the
-        # same seed reproduces exactly this sequence.
-        raise NotImplementedError("keys.py is a stub; implement Keys.__next__")
+        self.bounds = list(bounds)
+        self.mcv = list(mcv)
+        weights = list(mcv_weights) or [1.0] * len(self.mcv)
+        self.cum = list(itertools.accumulate(weights))
+        # Without a histogram there is nothing but the listed values to draw.
+        self.mcv_share = float(mcv_share) if len(self.bounds) >= 2 else 1.0
+        self.null_pct = float(null_pct)
+        self.digits = round
 
     def __iter__(self):
         return self
+
+    def __next__(self):
+        rng = self.rng
+        if self.null_pct and rng.random() < self.null_pct:
+            return ""
+        if self.mcv and rng.random() < self.mcv_share:
+            return rng.choices(self.mcv, cum_weights=self.cum)[0]
+        bucket = rng.randrange(len(self.bounds) - 1)
+        low, high = self.bounds[bucket], self.bounds[bucket + 1]
+        if self.kind == "text":
+            return low if rng.random() < 0.5 else high
+        if self.kind == "float":
+            value = rng.uniform(low, high)
+            return _round(value, self.digits) if self.digits is not None else value
+        value = rng.randint(low, high)
+        if self.kind == "date":
+            return datetime.date.fromordinal(value).isoformat()
+        if self.kind in ("timestamp", "timestamptz"):
+            moment = _EPOCH + datetime.timedelta(microseconds=value)
+            text = moment.strftime("%Y-%m-%d %H:%M:%S.%f")
+            return text + "+00:00" if self.kind == "timestamptz" else text
+        return value
+'''
+
+
+EMIT_KEYS = '''\
+\"\"\"Keys that have to agree across tables: primary keys, unique columns, and
+the foreign keys that point at them.
+
+Generated by dbprofiler; regenerate rather than edit. If you do edit it,
+generate keeps your version and says so.
+
+How it works
+------------
+dbworkload expands each yaml `seed` into one sub-seed per generation process,
+and hands each process an equal share of a table's rows. This class recovers
+which process it is from its sub-seed (key_seed and procs are the yaml seed and
+-x), so the row it is producing has a global ordinal. Every key is a pure
+function of (table, ordinal):
+
+    int    ordinal + 1
+    uuid   a 128-bit hash of the table name and ordinal
+    text   the table name and ordinal, padded to the source's width
+
+so a parent's keys are unique without coordination, and a child can name any
+parent row by choosing a parent ordinal and applying the same function. A
+child chooses its parent from the most-common values of its own foreign-key
+column -- the hottest parents keep their share, mapped to the first parent
+ordinals -- and uniformly otherwise. A foreign key that is itself unique (one
+row per parent) takes parent ordinals in order instead.
+
+-x is part of the data definition: a different process count is different
+data, and the yaml, this file and the row counts all assume @@PROCS@@.
+
+Foreign keys in this bundle, with the fan-out each one has to reproduce:
+
+@@FAN_OUT@@
+
+Spreading children uniformly over every parent reproduces the per-parent-row
+figure; the most-common values add the hot parents on top.
+
+Not derived here -- generated independently, so check them before loading:
+
+@@KEYS_UNSUPPORTED@@
+\"\"\"
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import random
+import uuid
+
+
+def key_value(kind, table, ordinal, width=0, max_len=0):
+    if kind == "int":
+        return ordinal + 1
+    digest = hashlib.blake2b(("%s:%d" % (table, ordinal)).encode(), digest_size=16).digest()
+    if kind == "uuid":
+        return str(uuid.UUID(bytes=digest))
+    text = "%s-%d" % (table, ordinal)
+    if max_len and len(text) > max_len:
+        text = str(ordinal)
+    if len(text) + 1 < width:
+        text = (text + "-" + digest.hex() * 4)[:width]
+    return text[:max_len] if max_len else text
+
+
+class Keys:
+    def __init__(self, seed=0, role="key", table="", kind="int", rows=0, procs=1,
+                 key_seed=0, parent_table="", parent_rows=0, mcv_weights=(),
+                 mcv_share=0.0, null_pct=0.0, width=0, max_len=0):
+        sub_seeds = random.Random(key_seed)
+        seeds = [sub_seeds.random() for _ in range(procs)]
+        if seed not in seeds:
+            raise ValueError(
+                "keys.py was generated for -x %d; generate the data with that value" % procs)
+        self.ordinal = seeds.index(seed) * (rows // procs)
+        self.rng = random.Random(seed)
+        self.role, self.table, self.kind = role, table, kind
+        self.parent_table, self.parent_rows = parent_table, max(int(parent_rows), 1)
+        self.cum = list(itertools.accumulate(mcv_weights))
+        self.mcv_share = float(mcv_share)
+        self.null_pct = float(null_pct)
+        self.width, self.max_len = int(width), int(max_len)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        ordinal = self.ordinal
+        self.ordinal += 1
+        if self.role == "key":
+            return key_value(self.kind, self.table, ordinal, self.width, self.max_len)
+        rng = self.rng
+        if self.null_pct and rng.random() < self.null_pct:
+            return ""
+        if self.role == "ref_unique":
+            parent = ordinal % self.parent_rows
+        elif self.cum and rng.random() < self.mcv_share:
+            parent = rng.choices(range(len(self.cum)), cum_weights=self.cum)[0]
+        else:
+            parent = rng.randrange(self.parent_rows)
+        return key_value(self.kind, self.parent_table, parent, self.width, self.max_len)
 '''
 
 
 EMIT_WORKLOAD = '''\
 """Workload for the reproduction database, plus its bootstrap and finalize steps.
 
-    THIS FILE IS A STUB. TODO: implement the three sections marked below.
+    @@STATUS_DOC@@
 
     python3 workload.py bootstrap <dsn>    # reference rows the load depends on
     python3 workload.py finalize <dsn>     # derived rows and fixups
@@ -4114,30 +4551,70 @@ What goes here
    real value is an empty string arrives as NULL; if the schema distinguishes
    the two, correct it here. Keep each statement's transaction small.
 
-3. The workload itself -- one method per transaction shape, weighted. The
-   bundle's observations/pg_stat_statements.csv is the source: it carries the
-   statement text, the call count and the total execution time for every shape
-   the source actually ran. Transcribe the shapes that matter, and weight them
-   by call count rather than by guess. Note which ones you chose not to model
-   and why.
+3. The workload itself -- SHAPES below, one entry per transaction shape,
+   weighted by the call counts in the bundle's
+   observations/pg_stat_statements.csv. generate drafts every shape whose
+   placeholders it can tie to a column and lists the rest in NOT_MODELED with
+   the reason. Review both: keep the shapes that matter, transcribe the ones it
+   could not bind, and note which ones you chose not to model and why.
 
 Addressing the generated rows
 -----------------------------
-If keys.py gives the data a key space that is a pure function of (sub-seed, row
-ordinal), reuse it here so a read can name a row instead of hunting for one.
-PROCS must match the -x the data was generated with.
+A drafted shape binds each placeholder to a sample of the rows already in the
+target, so reads find rows. If keys.py gives the data a key space that is a
+pure function of (sub-seed, row ordinal), reuse it instead so a read can name a
+row without sampling. PROCS must match the -x the data was generated with.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
+import os
 import random
 import sys
+import uuid
 
 SCHEMA = "@@SCHEMA@@"
 
 # Must equal the -x the data was generated with.
 PROCS = @@PROCS@@
+
+# reproduce.sh and `dbprofiler reproduce` refuse to run the workload while this
+# is True. Set it to False once loop() does real work.
+WORKLOAD_IS_STUB = @@IS_STUB@@
+
+# Rows each worker samples per bound column when it starts.
+SAMPLE_ROWS = @@SAMPLE_ROWS@@
+
+# One entry per transaction shape: (name, weight, sql, params[, then]). weight
+# is the source's call count, sql uses %(pN)s placeholders, and each param is
+# (placeholder, kind, detail):
+#   sample  (table, column)  a value drawn from rows already in the target
+#   row     (table, column, n)  that column of one row drawn per execution for
+#                            VALUES row n, so an INSERT's own columns keep the
+#                            combinations the target's rows (and its CHECKs) hold
+#   const   value            a fixed value, for LIMIT and OFFSET
+#   now     kind             the current time, for a date or timestamp written
+#   uuid / int / text        a fresh value, for a key an INSERT must not repeat
+#                            (detail is the bit width for int)
+# then, when present, holds further (sql, params) run after sql in the same
+# transaction. generate infers those groups from identical call counts, since
+# pg_stat_statements records no transaction boundaries; split or reorder one
+# that is wrong.
+#
+# These statements are the source application's own, transcribed verbatim. An
+# aggregate here reproduces what the source ran; it is not a check this kit
+# invented, and nothing else in the kit may carry one.
+SHAPES: tuple = @@SHAPES@@
+
+# NOT MODELED -- statements the source ran that SHAPES leaves out, busiest
+# first, as (statement, reason).
+NOT_MODELED: tuple = @@NOT_MODELED@@
+
+
+def _quote(name):
+    return '"' + name.replace('"', '""') + '"'
 
 
 class Workload:
@@ -4150,16 +4627,105 @@ class Workload:
         # session -- search_path above all -- belongs in the connection URI as a
         # server-side default, not in a SET issued here.
         self.id = id
-        self.rng = random.Random(id)
+        # dbworkload numbers threads within each process, so ids repeat across
+        # processes; without the pid, workers would mint identical keys.
+        self.rng = random.Random((os.getpid() << 16) ^ id)
+        self.pools = {}
+        self.rows = {}
+        bound = [
+            (kind, tuple(detail))
+            for shape in SHAPES
+            for params in [shape[3]] + [p for _, p in (shape[4:5] or [()])[0]]
+            for _, kind, detail in params
+            if kind in ("sample", "row")
+        ]
+        wanted = sorted({detail for kind, detail in bound if kind == "sample"})
+        row_columns = {}
+        for kind, detail in bound:
+            if kind == "row":
+                row_columns.setdefault(detail[0], set()).add(detail[1])
+        with conn.cursor() as cur:
+            for table, column in wanted:
+                cur.execute(
+                    "SELECT %s FROM %s.%s WHERE %s IS NOT NULL LIMIT %d"
+                    % (_quote(column), _quote(SCHEMA), _quote(table), _quote(column),
+                       SAMPLE_ROWS)
+                )
+                self.pools[(table, column)] = [row[0] for row in cur.fetchall()]
+            for table, columns in sorted(row_columns.items()):
+                columns = sorted(columns)
+                # NULLs included: a NULL that rides along with a value is part
+                # of the combination being preserved.
+                cur.execute(
+                    "SELECT %s FROM %s.%s LIMIT %d"
+                    % (", ".join(_quote(c) for c in columns), _quote(SCHEMA),
+                       _quote(table), SAMPLE_ROWS)
+                )
+                self.rows[table] = [dict(zip(columns, row)) for row in cur.fetchall()]
+        self.transactions = [self._transaction(*shape) for shape in SHAPES]
+        self.weights = [shape[1] for shape in SHAPES]
 
     def loop(self):
-        # TODO: return the transaction functions, repeated in proportion to the
-        # call counts in observations/pg_stat_statements.csv.
-        return [self.todo_transaction]
+        # dbworkload calls this every cycle, so one weighted pick per cycle
+        # reproduces the call-count mix exactly over a run.
+        if not self.transactions:
+            return [self.todo_transaction]
+        return self.rng.choices(self.transactions, weights=self.weights)
 
     def todo_transaction(self, conn):
         """TODO: replace with a transcribed transaction shape."""
         raise NotImplementedError("workload.py is a stub; implement loop()")
+
+    def _value(self, kind, detail):
+        if kind == "sample":
+            pool = self.pools.get(tuple(detail))
+            return self.rng.choice(pool) if pool else None
+        if kind == "const":
+            return detail
+        if kind == "now":
+            now = datetime.datetime.now(datetime.timezone.utc)
+            return now.date() if detail == "date" else (
+                now if detail == "timestamptz" else now.replace(tzinfo=None))
+        if kind == "uuid":
+            return uuid.UUID(int=self.rng.getrandbits(128), version=4)
+        if kind == "int":
+            return self.rng.randrange(1 << (detail - 1), 1 << detail)
+        if kind == "text":
+            return uuid.UUID(int=self.rng.getrandbits(128), version=4).hex
+        raise ValueError("unknown parameter kind %r" % kind)
+
+    def _transaction(self, name, weight, sql, params, then=()):
+        statements = ((sql, params),) + tuple(then)
+
+        def run(conn):
+            picked = {}
+
+            def value(kind, detail):
+                if kind != "row":
+                    return self._value(kind, detail)
+                table, column, number = detail
+                if (table, number) not in picked:
+                    rows = self.rows.get(table)
+                    picked[(table, number)] = self.rng.choice(rows) if rows else {}
+                return picked[(table, number)].get(column)
+
+            with conn.cursor() as cur:
+                for text, bound in statements:
+                    values = {p: value(kind, detail) for p, kind, detail in bound}
+                    cur.execute(text, values)
+                    if getattr(cur, "description", None):
+                        cur.fetchall()
+
+        def transaction(conn):
+            if len(statements) == 1:
+                run(conn)
+                return
+            # dbworkload connects in autocommit mode; group these explicitly.
+            with conn.transaction():
+                run(conn)
+
+        transaction.__name__ = name
+        return transaction
 
 
 # TODO: reference rows the load's foreign keys depend on. (label, statement, rows)
@@ -4320,7 +4886,10 @@ CONCURRENCY=32
 DURATION=300
 DELAY_STATS=30
 RAMP=0
-APP_NAME="baseline"
+# application_name per phase, so the target's statement statistics separate
+# building the database (everything up to refresh) from verifying it (run).
+DATAGEN_APP_NAME="@@DATAGEN_APP_NAME@@"
+APP_NAME="@@VERIFY_APP_NAME@@"
 WORKLOAD_ARGS='{}'
 
 START_AT=""
@@ -4356,7 +4925,8 @@ Usage: ${0##*/} [options]
   --duration N          Run duration in seconds (default: $DURATION)
   --delay-stats N       Seconds of warmup excluded from stats (default: $DELAY_STATS)
   --ramp N              Ramp-up seconds (default: $RAMP)
-  --app-name NAME       Run label (default: $APP_NAME)
+  --datagen-app-name NAME  application_name while building (default: $DATAGEN_APP_NAME)
+  --app-name NAME       application_name for the run step (default: $APP_NAME)
   --workload-args JSON  --args payload for dbworkload
 
   --start-at STEP       Begin at STEP instead of the first
@@ -4382,6 +4952,7 @@ while [[ $# -gt 0 ]]; do
     --delay-stats)       DELAY_STATS="$2"; shift 2 ;;
     --ramp|-r)           RAMP="$2"; shift 2 ;;
     --app-name|-a)       APP_NAME="$2"; shift 2 ;;
+    --datagen-app-name)  DATAGEN_APP_NAME="$2"; shift 2 ;;
     --workload-args)     WORKLOAD_ARGS="$2"; shift 2 ;;
     --start-at)          START_AT="$2"; shift 2 ;;
     --stop-after)        STOP_AFTER="$2"; shift 2 ;;
@@ -4396,7 +4967,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 KIT="$(cd -- "$KIT" && pwd)"
+# Every psql below, and workload.py's bootstrap and finalize, connect as the
+# datagen application; the run step names itself with -a.
+export PGAPPNAME="$DATAGEN_APP_NAME"
 [[ -n "$CSV_DIR" ]] || CSV_DIR="$KIT/csv"
+# dbworkload runs from the kit directory, so a relative --csv-dir is anchored here.
+case "$CSV_DIR" in /*) ;; *) CSV_DIR="$PWD/$CSV_DIR" ;; esac
 # The generated CockroachDB schema, unless one was named. Pass the bundle's own
 # schema.sql with --schema-file to apply that instead.
 [[ -n "$SCHEMA_FILE" || ! -f "$KIT/@@SCHEMA_SQL@@" ]] || SCHEMA_FILE="$KIT/@@SCHEMA_SQL@@"
@@ -4572,7 +5148,8 @@ step_generate() {
     return 0
   fi
   info "generating TSVs with -x $GEN_PROCS"
-  dbworkload util csv -i "$KIT/$YAML" -x "$GEN_PROCS" -o "$CSV_DIR"
+  # From the kit directory: the yaml's `type: custom` paths are relative to it.
+  (cd -- "$KIT" && dbworkload util csv -i "$KIT/$YAML" -x "$GEN_PROCS" -o "$CSV_DIR")
   info "$(find "$CSV_DIR" -name '*.tsv' -type f | wc -l | tr -d ' ') files written"
 }
 
@@ -4629,7 +5206,27 @@ step_refresh() {
 
 step_run() {
   say "Run"
-  info "$CONCURRENCY workers, ${DURATION}s, ${DELAY_STATS}s excluded from stats"
+  # A stub workload raises on every transaction, and dbworkload carries on: it
+  # logs the error, sleeps, retries, and exits 0 having done nothing. So the
+  # stub is refused here, and a run that completes nothing is a failure.
+  if grep -Eq '^WORKLOAD_IS_STUB[[:space:]]*=[[:space:]]*True' "$KIT/workload.py" ||
+     { ! grep -Eq '^WORKLOAD_IS_STUB' "$KIT/workload.py" &&
+       grep -q 'THIS FILE IS A STUB' "$KIT/workload.py"; }; then
+    echo "$KIT/workload.py is still a stub (WORKLOAD_IS_STUB = True)," >&2
+    echo "so a run would do nothing." >&2
+    echo "Implement loop() and set the flag to False, or regenerate the kit from a bundle" >&2
+    echo "that carries pg_stat_statements to get a drafted workload." >&2
+    exit 1
+  fi
+
+  # Stats from a run shorter than its warmup would be empty, and an empty
+  # report reads as a run that did nothing.
+  local delay="$DELAY_STATS"
+  (( delay < DURATION )) || delay=0
+
+  info "$CONCURRENCY workers, ${DURATION}s, ${delay}s excluded from stats"
+  local log
+  log="$(mktemp)"
   dbworkload run \\
     -w "$KIT/workload.py" \\
     --uri "$DSN" \\
@@ -4637,10 +5234,29 @@ step_run() {
     -c "$CONCURRENCY" \\
     -d "$DURATION" \\
     -r "$RAMP" \\
-    --delay-stats "$DELAY_STATS" \\
+    --delay-stats "$delay" \\
     -a "$APP_NAME" \\
     -s \\
-    --args "$WORKLOAD_ARGS"
+    --args "$WORKLOAD_ARGS" 2>&1 | tee "$log"
+
+  # tot_ops is the second number after the label on the last __cycle__ row. A
+  # worker whose every transaction fails never finishes a cycle, so there is no
+  # such row at all.
+  local total
+  total="$(awk '/__cycle__/ {
+      sub(/.*__cycle__/, ""); n = 0
+      while (match($0, /[0-9][0-9,]*/)) {
+        n++; v = substr($0, RSTART, RLENGTH); $0 = substr($0, RSTART + RLENGTH)
+        if (n == 2) { gsub(/,/, "", v); t = v }
+      }
+    } END { print t + 0 }' "$log")"
+  rm -f "$log"
+  if (( total == 0 )); then
+    echo "the workload ran but completed no transaction; every one failed" >&2
+    echo "(see the errors above)" >&2
+    exit 1
+  fi
+  info "$total transactions completed"
 }
 
 ###############################################################################
@@ -4670,8 +5286,9 @@ was read out of that bundle.
 | `@@SCHEMA_SQL@@` | CockroachDB schema, one section per table, with index recommendations |
 | `@@YAML@@` | the generation definition. Output, not source -- see `gen_yaml.py` |
 | `gen_yaml.py` | rebuilds the definition from the bundle |
-| `keys.py` | **stub.** Custom generators for keys that span tables |
-| `workload.py` | **stub.** Workload, plus bootstrap and finalize |
+| `keys.py` | derived. Generators for keys that span tables |
+| `distributions.py` | draws columns from most-common values and histograms |
+| `workload.py` | @@WORKLOAD_STATUS@@ Workload, plus bootstrap and finalize |
 | `gen_import.py` | emits `IMPORT INTO`, in foreign-key order |
 | `reproduce.sh` | driver: schema, bootstrap, generate, load, finalize, validate, refresh, run |
 
@@ -4682,10 +5299,13 @@ export DSN='postgresql://host:26257/reproduction'
 export PGUSER=someone
 read -rs PGPASSWORD && export PGPASSWORD
 
-./reproduce.sh --schema-file /path/to/schema.sql --stop-after load
+./reproduce.sh --stop-after load        # build the dataset
+./reproduce.sh --start-at run           # then run the workload against it
 ```
 
-`--start-at` and `--stop-after` make each step independently re-runnable.
+`--start-at` and `--stop-after` make each step independently re-runnable. The
+run step refuses a `workload.py` whose `WORKLOAD_IS_STUB` is still `True`, and
+fails a run that completes no transaction.
 
 ## What was derived
 
@@ -4695,12 +5315,14 @@ Column shape is derived one column at a time, which is all per-column
 statistics support:
 
 - **Type** from the declared type.
-- **Range** for dates, timestamps and numbers from the first and last histogram
-  bucket boundary -- so the span is the observed one, not a guess.
+- **Shape** for numbers, dates, timestamps and enumerable text from the
+  histogram, through `distributions.py`: a most-common value at its recorded
+  share of the non-null rows, otherwise a value from an equi-depth bucket chosen
+  uniformly -- so skew and the tail past the most-common list survive.
 - **Value frequencies** from the most-common value list. Those frequencies count
   nulls, but the generator applies `null_pct` separately, so they are
-  renormalized over the non-null rows first. Values past the end of the list
-  share what frequency is left over.
+  renormalized over the non-null rows first. A column with no histogram keeps
+  the plain generators, its range taken from whatever bounds there are.
 - **Null fraction** straight from the statistics.
 - **Width** from the declared length where the type has one, otherwise from the
   observed average.
@@ -4717,11 +5339,7 @@ The three things below cannot be derived from per-column statistics. They are
 emitted as stubs rather than guesses, because a plausible-looking wrong answer
 here is worse than an obvious gap.
 
-1. **TODO: keys that span tables** (`keys.py`). Every column is currently
-   generated independently, so a child's foreign key holds a value that is very
-   unlikely to exist in its parent. Any join in the workload returns nothing
-   until this is implemented. The foreign keys and the fan-out each one has to
-   reproduce are listed in `keys.py`.
+@@KEYS_TODO@@
 
 2. **TODO: which most-common values are a vocabulary** (`@@YAML@@`). Values are
    reproduced verbatim. That is right for a closed vocabulary -- statuses,
@@ -4731,10 +5349,7 @@ here is worse than an obvious gap.
    synthetic values of the same shape, width and cardinality, and the bundle's
    own documentation warns that these values came from the source.
 
-3. **TODO: the workload** (`workload.py`). The bundle's
-   `observations/pg_stat_statements.csv` carries the statement text, call count
-   and execution time for every shape the source ran. Transcribe the ones that
-   matter and weight them by call count.
+@@WORKLOAD_TODO@@
 
 @@FLAGGED@@
 
@@ -4957,7 +5572,8 @@ def index_recommendations(table: dict, indexes, relationships) -> list:
     return out
 
 
-def render_crdb_schema(schema, tables, indexes, relationships, sequences, order) -> str:
+def render_crdb_schema(schema, tables, indexes, relationships, sequences, order,
+                       identity_starts=None) -> str:
     """Render a CockroachDB schema grouped one section per table."""
     by_name = {t["name"]: t for t in tables}
     lines = [
@@ -4978,7 +5594,10 @@ def render_crdb_schema(schema, tables, indexes, relationships, sequences, order)
         "--     index: each such index is emitted commented out, by name",
         "--   * triggers, views, comments, partitioning",
         "--   * column DEFAULT expressions, omitted on purpose: a PostgreSQL default",
-        "--     often does not parse here, and the loaded data supplies every value",
+        "--     often does not parse here, and the loaded data supplies every value.",
+        "--     Identity columns are the exception: the source's inserts omit them, so",
+        "--     they are kept, BY DEFAULT so the load can supply values, and starting",
+        "--     past the keys the kit generates",
         "",
     ]
 
@@ -5015,6 +5634,9 @@ def render_crdb_schema(schema, tables, indexes, relationships, sequences, order)
         for column in sorted(table.get("columns", ()), key=lambda c: c.get("ordinal", 0)):
             spelling, known = _crdb_mapped(column["data_type"])
             null = "NULL" if column.get("is_nullable", True) else "NOT NULL"
+            if column.get("identity"):
+                start = (identity_starts or {}).get((table_name, column["name"]), 1)
+                null += f" GENERATED BY DEFAULT AS IDENTITY (START WITH {start})"
             note = ""
             if not known:
                 note = f"  -- review: no CockroachDB mapping for {column['data_type']!r}"
@@ -5123,7 +5745,18 @@ def _fan_out_table(relationships, schema: str) -> str:
             continue
         fan_out = relationship.get("fan_out") or {}
         mean = fan_out.get("mean")
-        mean_text = f"{float(mean):.2f} children per parent" if mean else "fan-out unknown"
+        floor = fan_out.get("parent_mean")
+        if mean and floor:
+            # The true children-per-referenced-parent lies between the two:
+            # sampled n_distinct undercounts a skewed key, inflating `mean`.
+            mean_text = (
+                f"{float(floor):.2f} per parent row; at most {float(mean):.2f} "
+                "per referenced parent"
+            )
+        elif mean:
+            mean_text = f"{float(mean):.2f} children per parent"
+        else:
+            mean_text = "fan-out unknown"
         rows.append(
             "    {child}.{child_cols} -> {parent}.{parent_cols}  ({mean})".format(
                 child=relationship.get("child_table", "?"),
@@ -5163,7 +5796,7 @@ def _derived_summary(tables, order, scale: int, procs: int) -> str:
 UNIQUE_CAPABLE = frozenset({"uuid"})
 
 
-def _unique_column_warnings(tables, indexes) -> list:
+def _unique_column_warnings(tables, indexes, plan=None) -> list:
     """Unique columns that no built-in generator can actually keep unique.
 
     dbworkload has no sequence generator: `integer` draws from a range, so a
@@ -5184,7 +5817,7 @@ def _unique_column_warnings(tables, indexes) -> list:
         columns = {c["name"]: c for c in table.get("columns", ())}
         for name in keys:
             column = columns.get(name)
-            if column is None:
+            if column is None or (plan and (table["name"], name) in plan):
                 continue
             kind, _ = column_generator(column)
             if kind in UNIQUE_CAPABLE:
@@ -5221,9 +5854,28 @@ def _flagged_columns(tables) -> str:
     return "### Columns that need a second look\n\n" + "\n".join(flagged) + "\n"
 
 
-def _flagged_section(tables, indexes) -> str:
+def _keys_readme(plan: dict, unsupported: list) -> str:
+    """The README's keys item: what keys.py derived, and what it left out."""
+    keys = sum(1 for a in plan.values() if a["role"] == "key")
+    refs = len(plan) - keys
+    text = (
+        f"1. **Keys that span tables** (`keys.py`) -- derived: {keys} key column(s) "
+        f"and {refs} foreign key(s) generate from keys.py, so keys are unique and\n"
+        "   every reference names a generated parent, with the hottest parents\n"
+        "   keeping their share."
+    )
+    if unsupported:
+        text += (
+            " **TODO:** these are still generated independently and can fail the\n"
+            "   load or leave joins empty:\n\n"
+            + "\n".join(f"   - {u}" for u in unsupported)
+        )
+    return text
+
+
+def _flagged_section(tables, indexes, plan=None) -> str:
     parts = []
-    unique = _unique_column_warnings(tables, indexes)
+    unique = _unique_column_warnings(tables, indexes, plan)
     if unique:
         parts.append(
             "### Unique columns that will collide -- TODO\n\n"
@@ -5236,6 +5888,597 @@ def _flagged_section(tables, indexes) -> str:
     return "\n".join(parts)
 
 
+# ------------------------------------------------------------ workload draft ---
+# pg_stat_statements records every statement shape the source ran, with its call
+# count, and normalizes literals to $n placeholders. A shape whose placeholders
+# can each be tied to a column -- `col = $1`, `col IN ($2, $3)`, a position in an
+# INSERT's column list -- can run against the reproduction with values sampled
+# from the rows already loaded there, so a read finds rows and a write lands on
+# real keys. Anything that cannot be bound that way is reported by name, with a
+# reason, rather than guessed at: the draft is a starting point a person
+# reviews, and a list of what it left out is the most useful part of that.
+
+# Shapes in a draft, busiest first. Past this the long tail is listed, not drafted.
+DRAFT_MAX_SHAPES = 25
+
+# Rows each worker samples per bound column when the workload starts. No ORDER
+# BY: a random sample would sort the whole table, and the first rows of an index
+# are a cheap, adequate pool for a draft.
+DRAFT_SAMPLE_ROWS = 1000
+
+# Characters of statement text quoted when a shape is listed as not modeled.
+DRAFT_EXCERPT_CHARS = 160
+
+# The value a LIMIT or OFFSET placeholder runs with.
+DRAFT_CONSTANTS = {"limit": 10, "offset": 0, "fetch": 10}
+
+_DRAFT_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_DRAFT_CAST = r"(?:\s*::\s*[A-Za-z_][\w]*(?:\s*\([\d\s,]*\))?(?:\[\])?)*"
+_DRAFT_PARAM = rf"\$(\d+){_DRAFT_CAST}"
+_DRAFT_COLUMN = rf"(?:({_DRAFT_IDENT})\s*\.\s*)?({_DRAFT_IDENT})"
+_DRAFT_OP = r"(?:=|<>|!=|<=|>=|<|>|(?:not\s+)?i?like)"
+
+_DRAFT_KIND = re.compile(r"^\s*(select|insert|update|delete)\b", re.IGNORECASE)
+_DRAFT_TABLE = re.compile(
+    rf"\b(?:from|join|into|update)\s+(?:only\s+)?"
+    rf"({_DRAFT_IDENT}(?:\s*\.\s*{_DRAFT_IDENT})?)"
+    rf"(?:\s+(?:as\s+)?({_DRAFT_IDENT}))?",
+    re.IGNORECASE,
+)
+_DRAFT_COLUMN_OP_PARAM = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s*{_DRAFT_OP}\s*{_DRAFT_PARAM}", re.IGNORECASE
+)
+_DRAFT_PARAM_OP_COLUMN = re.compile(
+    rf"{_DRAFT_PARAM}\s*{_DRAFT_OP}\s*{_DRAFT_COLUMN}(?![\w(])", re.IGNORECASE
+)
+_DRAFT_COLUMN_ARITH_PARAM = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s*[-+*/]\s*{_DRAFT_PARAM}", re.IGNORECASE
+)
+_DRAFT_PARAM_ARITH_COLUMN = re.compile(
+    rf"{_DRAFT_PARAM}\s*[-+*/]\s*{_DRAFT_COLUMN}(?![\w(])", re.IGNORECASE
+)
+_DRAFT_BETWEEN = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s+(?:not\s+)?between\s+{_DRAFT_PARAM}\s+and\s+{_DRAFT_PARAM}",
+    re.IGNORECASE,
+)
+_DRAFT_IN_LIST = re.compile(
+    rf"(?<![\w.$]){_DRAFT_COLUMN}\s+(?:not\s+)?in\s*\(((?:\s*{_DRAFT_PARAM}\s*,?)+)\)",
+    re.IGNORECASE,
+)
+_DRAFT_CONSTANT = re.compile(
+    rf"\b(limit|offset|fetch\s+(?:first|next))\s+{_DRAFT_PARAM}", re.IGNORECASE
+)
+_DRAFT_INSERT = re.compile(
+    rf"^\s*insert\s+into\s+{_DRAFT_IDENT}(?:\s*\.\s*{_DRAFT_IDENT})?\s*\(([^)]*)\)\s*"
+    rf"values\s*(.+?)(?:\s+on\s+conflict\b.*|\s+returning\b.*)?$",
+    re.IGNORECASE | re.DOTALL,
+)
+_DRAFT_ANY_PARAM = re.compile(r"\$(\d+)")
+# A trailing row-locking clause. Its `UPDATE` and its `OF alias` are not a table
+# reference, so table scanning runs on the text with this removed.
+_DRAFT_LOCKING = re.compile(
+    rf"\s+for\s+(?:no\s+key\s+update|update|key\s+share|share)"
+    rf"(?:\s+of\s+{_DRAFT_IDENT}(?:\s*,\s*{_DRAFT_IDENT})*)?"
+    rf"(?:\s+(?:nowait|skip\s+locked))?\s*$",
+    re.IGNORECASE,
+)
+_DRAFT_CALL = re.compile(rf"({_DRAFT_IDENT})\s*\($")
+# ON CONFLICT naming a partial index by its predicate. With the predicate's
+# literals normalized to placeholders PostgreSQL cannot prove the index applies,
+# so the statement fails on every call however its values are chosen.
+_DRAFT_CONFLICT_PREDICATE = re.compile(
+    r"\bon\s+conflict\s*\([^)]*\)\s*where\b(?:(?!\bdo\b).)*\$\d", re.IGNORECASE
+)
+# Calls whose arguments all share one type, so a normalized literal among them
+# can be drawn from the column beside it. date_trunc's unit, round's digits and
+# the like are not of their column's type, and their value is not recoverable.
+_DRAFT_SAME_TYPE_CALLS = frozenset({"coalesce", "nullif", "greatest", "least"})
+_DRAFT_UNIT_CALLS = frozenset({"date_trunc", "date_part", "extract", "to_char", "date_bin"})
+_DRAFT_REFERENCE = re.compile(rf"(?<![\w.$]){_DRAFT_COLUMN}(?![\w(])")
+
+# Statements that ran exactly as often as each other, at least this often, and
+# include a write or a locking read, are drafted as one transaction. Below this
+# an equal count is too likely to be a coincidence.
+DRAFT_GROUP_MIN_CALLS = 1000
+_DRAFT_KEYWORDS = frozenset({
+    "where", "join", "inner", "left", "right", "full", "cross", "natural", "on",
+    "using", "set", "values", "order", "group", "having", "limit", "offset",
+    "fetch", "returning", "union", "except", "intersect", "for", "window", "as",
+    "lateral", "default", "select", "into", "from", "outer",
+})
+
+_INTEGER_BITS = {
+    "smallint": 15, "int2": 15, "integer": 31, "int": 31, "int4": 31,
+    "bigint": 63, "int8": 63,
+}
+_TEXT_TYPES = ("text", "character varying", "varchar", "character", "char", "string")
+
+
+@dataclass(frozen=True)
+class WorkloadShape:
+    """One transaction shape: a statement, its weight, and how to bind it.
+
+    params holds one (placeholder, kind, detail) per placeholder:
+    ("sample", (table, column)) draws from rows in the target, ("row", (table,
+    column, n)) takes that column from the one row sampled for VALUES row n of
+    this execution, ("const", value) is fixed, and ("uuid" | "int" | "text", detail) mints a value an INSERT must
+    not repeat -- detail is the bit width for "int".
+    """
+
+    name: str
+    weight: int
+    sql: str
+    params: tuple
+    # Further (sql, params) statements run after this one in the same
+    # transaction, for a group inferred from identical call counts.
+    then: tuple = ()
+
+
+@dataclass(frozen=True)
+class WorkloadDraft:
+    shapes: tuple
+    skipped: tuple  # (excerpt, reason)
+
+
+def _draft_ident(text: str) -> str:
+    text = text.strip()
+    if text.startswith('"') and text.endswith('"'):
+        return text[1:-1].replace('""', '"')
+    return text.lower()
+
+
+def _draft_excerpt(text: str) -> str:
+    """A short quotation of a statement that is safe to write into a kit file.
+
+    Kit files may never carry a COUNT or a credentialed URL, and a statement
+    that held one is exactly the kind that gets listed as not modeled, so the
+    text of those is withheld rather than quoted.
+    """
+    flat = " ".join(text.split())
+    if CREDENTIALED_URL.search(flat) or COUNT_CALL.search(flat):
+        return "(statement text withheld)"
+    if len(flat) > DRAFT_EXCERPT_CHARS:
+        flat = flat[: DRAFT_EXCERPT_CHARS - 3] + "..."
+    return flat
+
+
+def _draft_written_time(column: dict):
+    """("now", kind) for a date or timestamp column a statement writes, else None.
+
+    Sampling history for a value being written backdates it: an UPDATE stamping
+    resolved_at, or an INSERT's created_at, would land wherever the sampled row
+    did -- often before a sibling column it is checked against, and never in the
+    recent window the workload's own reads ask about. The source wrote the
+    current time far more often than anything else, so that is what runs.
+    """
+    data_type = str(column.get("data_type", "")).lower()
+    if data_type.startswith("timestamp"):
+        return ("now", "timestamptz" if "with time zone" in data_type else "timestamp")
+    if data_type == "date":
+        return ("now", "date")
+    return None
+
+
+def _draft_mint(column: dict):
+    """How an INSERT gets a fresh value for a key column, or None to sample."""
+    data_type = str(column.get("data_type", "")).lower()
+    if data_type == "uuid":
+        return ("uuid", None)
+    if data_type in _INTEGER_BITS:
+        return ("int", _INTEGER_BITS[data_type])
+    if data_type.startswith(_TEXT_TYPES):
+        return ("text", None)
+    return None
+
+
+def _draft_values_rows(text: str) -> list:
+    """Split a VALUES list into rows, and each row into its top-level items.
+
+    Depth-aware, because a row routinely holds a call -- now(),
+    jsonb_build_object($3, $4) -- and the commas inside it are not the row's.
+    Quoted text is skipped so a comma or parenthesis in a literal is inert.
+    """
+    rows, items, current, depth, quoted = [], [], [], 0, False
+    for char in text:
+        if quoted:
+            current.append(char)
+            quoted = char != "'"
+            continue
+        if char == "'":
+            quoted = True
+            current.append(char)
+        elif char == "(":
+            depth += 1
+            if depth > 1:
+                current.append(char)
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                items.append("".join(current))
+                rows.append(items)
+                items, current = [], []
+            elif depth > 0:
+                current.append(char)
+        elif char == "," and depth == 1:
+            items.append("".join(current))
+            current = []
+        elif depth >= 1:
+            current.append(char)
+    return rows
+
+
+def _draft_call_arguments(flat: str, position: int) -> tuple | None:
+    """(function name, argument text) of the call directly enclosing position."""
+    depth = 0
+    for start in range(position - 1, -1, -1):
+        char = flat[start]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            if depth:
+                depth -= 1
+                continue
+            call = _DRAFT_CALL.search(flat[: start + 1])
+            if not call or _draft_ident(call.group(1)) in _DRAFT_KEYWORDS | {"in", "values"}:
+                return None
+            depth = 0
+            for end in range(start + 1, len(flat)):
+                if flat[end] == "(":
+                    depth += 1
+                elif flat[end] == ")":
+                    if not depth:
+                        return _draft_ident(call.group(1)), flat[start + 1:end]
+                    depth -= 1
+            return None
+    return None
+
+
+def _draft_one(text, schema, tables, keys, parents):
+    """Return (sql, params, first table, kind) or a reason string."""
+    flat = " ".join(text.split())
+    if not flat:
+        return "empty statement"
+    if flat.lower().startswith("with "):
+        return "a WITH query; transcribe it by hand"
+    match = _DRAFT_KIND.match(flat)
+    if not match:
+        return "not a SELECT, INSERT, UPDATE or DELETE"
+    kind = match.group(1).lower()
+    if _DRAFT_CONFLICT_PREDICATE.search(flat):
+        return ("ON CONFLICT names a partial index by a predicate whose literals were "
+                "normalized to placeholders; transcribe it by hand with the real literals")
+    if CREDENTIALED_URL.search(flat):
+        return "carries a connection URL with credentials"
+
+    aliases = {}
+    first = None
+    for ref, alias in _DRAFT_TABLE.findall(_DRAFT_LOCKING.sub("", flat)):
+        parts = [_draft_ident(p) for p in re.split(r"\s*\.\s*(?=[\"A-Za-z_])", ref)]
+        if len(parts) == 2 and parts[0] != schema.lower() and parts[0] != schema:
+            return f"reads {'.'.join(parts)}, outside schema {schema}"
+        name = parts[-1]
+        if name not in tables:
+            return f"reads {name}, which is not a table in schema {schema}"
+        first = first or name
+        aliases[name] = name
+        if alias and _draft_ident(alias) not in _DRAFT_KEYWORDS:
+            aliases[_draft_ident(alias)] = name
+    if first is None:
+        return f"reads no table in schema {schema}"
+
+    def resolve(qualifier, column):
+        column = _draft_ident(column)
+        if qualifier:
+            table = aliases.get(_draft_ident(qualifier))
+            return (table, column) if table and column in tables[table] else None
+        owners = [t for t in dict.fromkeys(aliases.values()) if column in tables[t]]
+        return (owners[0], column) if len(owners) == 1 else None
+
+    bound = {}
+
+    def bind(number, value):
+        bound.setdefault(int(number), value)
+
+    if kind == "insert":
+        insert = _DRAFT_INSERT.match(flat)
+        if insert:
+            columns = [_draft_ident(c) for c in insert.group(1).split(",")]
+            for row_number, row in enumerate(_draft_values_rows(insert.group(2))):
+                for column, item in zip(columns, row):
+                    param = re.fullmatch(rf"\s*{_DRAFT_PARAM}\s*", item)
+                    if not param or column not in tables[first]:
+                        continue
+                    # A foreign key points at a row that exists, even when it is
+                    # also unique (one payment per order); only a key that
+                    # references nothing is minted.
+                    mint = None
+                    if (first, column) not in parents and column in keys[first]:
+                        mint = _draft_mint(tables[first][column])
+                    if mint:
+                        bind(param.group(1), mint)
+                    elif _draft_written_time(tables[first][column]):
+                        bind(param.group(1), _draft_written_time(tables[first][column]))
+                    elif (first, column) in parents:
+                        bind(param.group(1), ("sample", parents[(first, column)]))
+                    else:
+                        # The row's own columns come from one sampled row, so
+                        # values the schema ties together -- a status and the
+                        # reason only some statuses carry -- stay together.
+                        bind(param.group(1), ("row", (first, column, row_number)))
+
+    if kind == "update":
+        assignments = re.search(r"\bset\b(.*?)(?:\bwhere\b|\breturning\b|$)", flat,
+                                re.IGNORECASE)
+        for qualifier, column, number in _DRAFT_COLUMN_OP_PARAM.findall(
+                assignments.group(1) if assignments else ""):
+            target = resolve(qualifier, column)
+            written = target and _draft_written_time(tables[target[0]][target[1]])
+            if written:
+                bind(number, written)
+
+    for word, number in _DRAFT_CONSTANT.findall(flat):
+        bind(number, ("const", DRAFT_CONSTANTS[word.split()[0].lower()]))
+    for qualifier, column, low, high in _DRAFT_BETWEEN.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(low, ("sample", target))
+            bind(high, ("sample", target))
+    for qualifier, column, items, _ in _DRAFT_IN_LIST.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            for number in _DRAFT_ANY_PARAM.findall(items):
+                bind(number, ("sample", target))
+    for qualifier, column, number in _DRAFT_COLUMN_OP_PARAM.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+    for number, qualifier, column in _DRAFT_PARAM_OP_COLUMN.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+    # `reserved = reserved + $1`: a value of the column's own scale is a
+    # reasonable operand, and far better than leaving the statement out.
+    for qualifier, column, number in _DRAFT_COLUMN_ARITH_PARAM.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+    for number, qualifier, column in _DRAFT_PARAM_ARITH_COLUMN.findall(flat):
+        target = resolve(qualifier, column)
+        if target:
+            bind(number, ("sample", target))
+
+    # `coalesce(sum(amount), $3)`: a normalized literal beside exactly one
+    # column, inside one call, is drawn from that column's own values.
+    for found in _DRAFT_ANY_PARAM.finditer(flat):
+        if int(found.group(1)) in bound:
+            continue
+        call = _draft_call_arguments(flat, found.start())
+        if call is None:
+            continue
+        function, arguments = call
+        if function in _DRAFT_UNIT_CALLS:
+            return (f"${found.group(1)} is a {function} unit or format, a literal "
+                    "pg_stat_statements normalized away; transcribe it by hand")
+        if function not in _DRAFT_SAME_TYPE_CALLS:
+            continue
+        targets = {
+            target
+            for qualifier, column in _DRAFT_REFERENCE.findall(arguments)
+            if _draft_ident(column) not in _DRAFT_KEYWORDS
+            for target in [resolve(qualifier, column)]
+            if target
+        }
+        if len(targets) == 1:
+            bind(found.group(1), ("sample", targets.pop()))
+
+    wanted = sorted({int(n) for n in _DRAFT_ANY_PARAM.findall(flat)})
+    for number in wanted:
+        if number not in bound:
+            return f"could not tell which column ${number} binds"
+
+    sql = flat
+    if wanted:
+        sql = sql.replace("%", "%%")
+        sql = _DRAFT_ANY_PARAM.sub(lambda m: f"%(p{m.group(1)})s", sql)
+    params = tuple((f"p{n}", bound[n][0], bound[n][1]) for n in wanted)
+    return sql, params, first, kind
+
+
+def _draft_touches(flat: str, schema: str, tables) -> bool:
+    """True if a statement reads or writes any table in the kit's schema."""
+    for ref, _ in _DRAFT_TABLE.findall(_DRAFT_LOCKING.sub("", flat)):
+        parts = [_draft_ident(p) for p in re.split(r"\s*\.\s*(?=[\"A-Za-z_])", ref)]
+        if len(parts) == 2 and parts[0] not in (schema, schema.lower()):
+            continue
+        if parts[-1] in tables:
+            return True
+    return False
+
+
+def _draft_transactions(drafted) -> list:
+    """Group drafted statements into transactions, busiest first.
+
+    pg_stat_statements records no transaction boundaries, only per-statement
+    call counts. Statements that ran exactly as often as each other -- at a
+    count too high to be a coincidence, and including a write or a locking read
+    -- almost certainly ran together, so they become one transaction. Within it
+    the order is locking reads, other reads, inserts, updates, deletes: the
+    source's real order is not recorded, and that is the usual one.
+    """
+    def rank(entry):
+        sql, kind = entry[1][0], entry[1][3]
+        if kind == "select":
+            return 0 if _DRAFT_LOCKING.search(sql) else 1
+        return {"insert": 2, "update": 3, "delete": 4}[kind]
+
+    def writes(entry):
+        return rank(entry) != 1
+
+    by_calls: dict = collections.defaultdict(list)
+    for entry in drafted:
+        by_calls[int(entry[0]["calls"])].append(entry)
+    groups, seen = [], set()
+    for entry in drafted:
+        if id(entry) in seen:
+            continue
+        calls = int(entry[0]["calls"])
+        members = by_calls[calls]
+        if calls >= DRAFT_GROUP_MIN_CALLS and len(members) > 1 and any(map(writes, members)):
+            group = sorted(members, key=rank)
+        else:
+            group = [entry]
+        seen.update(id(m) for m in group)
+        groups.append(group)
+    return groups
+
+
+def derive_workload(statements, schema, tables, indexes, relationships=()) -> WorkloadDraft:
+    """Turn pg_stat_statements rows into the shapes a draft workload can run.
+
+    Opens nothing and runs nothing: it reads statement text and the profile.
+    """
+    by_table = {t["name"]: {c["name"]: c for c in t.get("columns", ())} for t in tables}
+    keys = {name: set() for name in by_table}
+    for index in indexes:
+        if (index.get("is_primary") or index.get("is_unique")) and index.get("table") in keys:
+            keys[index["table"]].update(
+                c["name"] for c in index.get("columns", ()) if c.get("is_key", True) and c["name"]
+            )
+    parents = {}
+    for relationship in relationships or ():
+        if schema not in (relationship.get("child_schema"), relationship.get("parent_schema")):
+            continue
+        if relationship.get("child_schema") != relationship.get("parent_schema"):
+            continue
+        for child, parent in zip(relationship.get("child_columns") or (),
+                                 relationship.get("parent_columns") or ()):
+            parents[(relationship["child_table"], child)] = (relationship["parent_table"], parent)
+
+    drafted, skipped, utility, outside = [], [], [], []
+    # Parameter types are part of a queryid, so one statement bound to NULL on
+    # some calls and to a value on others arrives as two rows. One shape each.
+    merged: dict = {}
+    for row in statements:
+        calls = int(row.get("calls") or 0)
+        if calls <= 0:
+            continue
+        flat = " ".join((row.get("query_text") or "").split())
+        if flat in merged:
+            merged[flat]["calls"] += calls
+        else:
+            merged[flat] = dict(row, query_text=flat, calls=calls)
+    ordered = sorted(merged.values(), key=lambda s: (-s["calls"], s["query_text"]))
+    for row in ordered:
+        text = row.get("query_text") or ""
+        result = _draft_one(text, schema, by_table, keys, parents)
+        if not isinstance(result, str):
+            drafted.append((row, result))
+            continue
+        # Catalog reads by monitoring, pg_dump and this profiler, and transaction
+        # control, are counted rather than listed: one line each, so the gaps in
+        # the application's own statements are not buried under them.
+        flat = " ".join(text.split())
+        if not flat.lower().startswith("with ") and not _DRAFT_KIND.match(flat):
+            utility.append(row)
+        elif not _draft_touches(flat, schema, by_table):
+            outside.append(row)
+        else:
+            skipped.append((_draft_excerpt(text), result))
+
+    for row, _ in drafted[DRAFT_MAX_SHAPES:]:
+        skipped.append((
+            _draft_excerpt(row["query_text"]),
+            f"outside the {DRAFT_MAX_SHAPES} busiest statements this draft models",
+        ))
+    shapes, names = [], collections.Counter()
+    for members in _draft_transactions(drafted[:DRAFT_MAX_SHAPES]):
+        (row, (sql, params, first, kind)), rest = members[0], members[1:]
+        base = re.sub(r"\W", "_", f"{'txn' if rest else kind}_{first}")
+        names[base] += 1
+        name = base if names[base] == 1 else f"{base}_{names[base]}"
+        shapes.append(WorkloadShape(
+            name=name, weight=int(row["calls"]), sql=sql, params=params,
+            then=tuple((r[1][0], r[1][1]) for r in rest),
+        ))
+    for group, reason in (
+        (outside, f"touch no table in schema {schema}: monitoring, pg_dump, this "
+                  "profiler, or another application"),
+        (utility, "not a SELECT, INSERT, UPDATE or DELETE: transaction control, SET, "
+                  "LOCK and maintenance"),
+    ):
+        if group:
+            calls = sum(int(r["calls"]) for r in group)
+            skipped.append((f"{len(group)} statement(s), {calls:,} calls", reason))
+    return WorkloadDraft(shapes=tuple(shapes), skipped=tuple(skipped))
+
+
+
+STUB_STATUS = "THIS FILE IS A STUB. TODO: implement the three sections marked below."
+
+
+def _workload_literal(values) -> str:
+    """A Python tuple literal, one element per line, that _fill can embed."""
+    if not values:
+        return "()"
+    return "(\n" + "".join(f"    {value!r},\n" for value in values) + ")"
+
+
+def render_workload(draft: WorkloadDraft, common: dict) -> str:
+    """workload.py: a runnable draft when shapes were derived, a stub otherwise."""
+    if draft.shapes:
+        status = (
+            "THIS FILE IS A GENERATED DRAFT of the workload, transcribed from the\n"
+            "    bundle's observations/pg_stat_statements.csv: "
+            f"{len(draft.shapes)} statement shape(s),\n"
+            "    weighted by call count. Review it before trusting it -- NOT_MODELED lists\n"
+            "    what it leaves out. TODO: BOOTSTRAP and FINALIZE are still yours."
+        )
+    else:
+        status = STUB_STATUS
+    shapes = tuple(
+        (shape.name, shape.weight, shape.sql, shape.params, shape.then)
+        if shape.then else (shape.name, shape.weight, shape.sql, shape.params)
+        for shape in draft.shapes
+    )
+    return _fill(
+        EMIT_WORKLOAD,
+        STATUS_DOC=status,
+        IS_STUB="False" if draft.shapes else "True",
+        SAMPLE_ROWS=str(DRAFT_SAMPLE_ROWS),
+        SHAPES=_workload_literal(shapes),
+        NOT_MODELED=_workload_literal(draft.skipped),
+        **common,
+    )
+
+
+def _workload_readme(draft: WorkloadDraft, had_statements: bool) -> tuple[str, str]:
+    """(file-table status, TODO paragraph) for the workload in the kit README."""
+    if draft.shapes:
+        lines = [
+            "3. **TODO: review the drafted workload** (`workload.py`). "
+            f"{len(draft.shapes)} statement shape(s) were transcribed from the bundle's",
+            "   `observations/pg_stat_statements.csv`, weighted by call count, with each",
+            "   placeholder bound to a sample of the rows in the target. Check the mix is",
+            "   the one that matters before reading anything into a run.",
+        ]
+        if draft.skipped:
+            lines += ["", "   Not modeled -- transcribe these by hand if they matter:", ""]
+            lines += [f"   - {reason}: `{excerpt}`" for excerpt, reason in draft.skipped]
+        return "**draft.**", "\n".join(lines)
+    reason = (
+        "None of the statements it recorded could be bound to columns, so nothing was "
+        "drafted."
+        if had_statements
+        else "This bundle carries no statements, so nothing was drafted."
+    )
+    return "**stub.**", (
+        "3. **TODO: the workload** (`workload.py`). The bundle's\n"
+        "   `observations/pg_stat_statements.csv` carries the statement text, call count\n"
+        "   and execution time for every shape the source ran. Transcribe the ones that\n"
+        f"   matter and weight them by call count. {reason}"
+    )
+
+
 def build_kit(
     profile: dict,
     scale: int = 1,
@@ -5245,6 +6488,7 @@ def build_kit(
     output: str = ".",
     dbprofiler_path: str = "dbprofiler.py",
     target_url: str | None = None,
+    statements=(),
 ) -> Kit:
     """Derive a complete kit from a profile. Writes nothing."""
     available = kit_schemas(profile)
@@ -5273,6 +6517,9 @@ def build_kit(
     indexes = [i for i in profile.get("indexes", ()) if i.get("schema") == schema]
     sequences = [q for q in profile.get("sequences", ()) if q.get("schema") == schema]
     yaml_name = KIT_YAML.format(schema=schema)
+    draft = derive_workload(statements, schema, tables, indexes, relationships)
+    workload_status, workload_todo = _workload_readme(draft, bool(statements))
+    plan, unsupported = key_plan(tables, indexes, relationships, scale, procs)
 
     common = {
         "SCHEMA": schema,
@@ -5283,13 +6530,22 @@ def build_kit(
         "DEFAULT_DSN": target_dsn(target_url)[0] if target_url else "",
         "TARGET_ENV": TARGET_URL_ENV_VAR,
         "TOOL_VERSION": VERSION,
+        "DATAGEN_APP_NAME": DATAGEN_APP_NAME,
+        "VERIFY_APP_NAME": VERIFY_APP_NAME,
     }
 
     entries = (
-        (yaml_name, render_kit_yaml(schema, tables, order, scale, procs)),
+        (yaml_name, render_kit_yaml(schema, tables, order, scale, procs, plan)),
         (
             KIT_SCHEMA_SQL,
-            render_crdb_schema(schema, tables, indexes, relationships, sequences, order),
+            render_crdb_schema(
+                schema, tables, indexes, relationships, sequences, order,
+                identity_starts={
+                    (t["name"], c["name"]): scaled_row_count(t.get("row_count_estimate"),
+                                                             scale, procs) + 1
+                    for t in tables for c in t.get("columns", ()) if c.get("identity")
+                },
+            ),
         ),
         (
             KIT_GEN_YAML,
@@ -5301,8 +6557,17 @@ def build_kit(
                 **common,
             ),
         ),
-        (KIT_KEYS, _fill(EMIT_KEYS, FAN_OUT=_fan_out_table(relationships, schema), **common)),
-        (KIT_WORKLOAD, _fill(EMIT_WORKLOAD, **common)),
+        (
+            KIT_KEYS,
+            _fill(
+                EMIT_KEYS,
+                FAN_OUT=_fan_out_table(relationships, schema),
+                KEYS_UNSUPPORTED="\n".join(f"    {u}" for u in unsupported) or "    (none)",
+                **common,
+            ),
+        ),
+        (KIT_DISTRIBUTIONS, EMIT_DISTRIBUTIONS),
+        (KIT_WORKLOAD, render_workload(draft, common)),
         (
             KIT_GEN_IMPORT,
             _fill(
@@ -5340,7 +6605,10 @@ def build_kit(
             _fill(
                 EMIT_README,
                 DERIVED=_derived_summary(tables, order, scale, procs),
-                FLAGGED=_flagged_section(tables, indexes),
+                FLAGGED=_flagged_section(tables, indexes, plan),
+                KEYS_TODO=_keys_readme(plan, unsupported),
+                WORKLOAD_STATUS=workload_status,
+                WORKLOAD_TODO=workload_todo,
                 **common,
             ),
         ),
@@ -5366,6 +6634,31 @@ def default_kit_output(bundle: Path) -> Path:
     return bundle.parent / (name + "-kit")
 
 
+def _untouched_workload_stub(name: str, existing: str) -> bool:
+    """True for a workload.py stub that holds nothing anyone wrote.
+
+    Byte comparison against a fresh stub cannot see this across releases: a
+    stub emitted by an earlier version differs from today's template without
+    having been touched, and keeping it would hide a drafted workload behind a
+    message saying it had been edited. A stub whose loop, BOOTSTRAP and
+    FINALIZE are all still empty has nothing to lose.
+    """
+    if name == KIT_KEYS:
+        # Earlier releases emitted keys.py as a stub that raised on first use.
+        # One whose __next__ still raises was never implemented.
+        return 'raise NotImplementedError("keys.py is a stub' in existing
+    if name != KIT_WORKLOAD:
+        return False
+    flag = _WORKLOAD_STUB_FLAG.search(existing)
+    is_stub = flag.group(1) == "True" if flag else "THIS FILE IS A STUB" in existing
+    return (
+        is_stub
+        and "return [self.todo_transaction]" in existing
+        and "\nBOOTSTRAP: tuple = ()\n" in existing
+        and "\nFINALIZE: tuple = ()\n" in existing
+    )
+
+
 def write_kit(kit: Kit, destination: Path, force: bool = False) -> tuple[str, ...]:
     """Write a kit into destination. Returns the names of stubs left untouched.
 
@@ -5381,6 +6674,10 @@ def write_kit(kit: Kit, destination: Path, force: bool = False) -> tuple[str, ..
     timestamp, and nothing to go stale: a stub nobody has touched is byte-equal
     to a fresh one and is simply rewritten.
     """
+    problems = [f"{name}: {problem}" for name, body in kit.entries
+                for problem in audit_kit_file(name, body)]
+    if problems:
+        raise ConfigError("refusing to write a kit that fails its audit: " + "; ".join(problems))
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     preserved = []
@@ -5391,7 +6688,8 @@ def write_kit(kit: Kit, destination: Path, force: bool = False) -> tuple[str, ..
                 existing = target.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 existing = None
-            if existing is not None and existing != body:
+            if (existing is not None and existing != body
+                    and not _untouched_workload_stub(name, existing)):
                 preserved.append(name)
                 continue
         target.write_text(body, encoding="utf-8")
@@ -5404,6 +6702,7 @@ def run_generate(args) -> int:
     """Build a kit from a bundle. Opens no connection and starts no child process."""
     bundle = Path(args.bundle)
     profile = read_bundle_profile(bundle)
+    statements = read_bundle_statements(bundle)
 
     available = kit_schemas(profile)
     schema = args.schema
@@ -5433,14 +6732,21 @@ def run_generate(args) -> int:
         output=str(destination.resolve()),
         dbprofiler_path=str(Path(__file__).resolve()),
         target_url=target,
+        statements=statements,
     )
 
     progress(f"schema {kit.schema}: {len(kit.entries)} files")
     preserved = write_kit(kit, destination, force=args.force)
     for name in preserved:
         progress(f"kept {name}: it has been edited, so it was not replaced")
-    if not preserved:
-        progress("keys.py and workload.py are stubs; see README.md")
+    if KIT_WORKLOAD not in preserved:
+        workload = kit.files[KIT_WORKLOAD]
+        if "WORKLOAD_IS_STUB = True" in workload:
+            progress("workload.py is a stub; see README.md")
+        else:
+            progress("workload.py is a generated draft; review it before running")
+    if KIT_KEYS not in preserved:
+        progress("keys.py derives the keys it can; README.md lists any it could not")
 
     # stdout carries the output path and nothing else, as with a bundle.
     print(destination)
@@ -5491,38 +6797,13 @@ TARGET_SQL_COPY = (
 # one partway and leave a half-populated table behind.
 DEFAULT_REPRODUCE_TIMEOUT = 7200
 
-REPRODUCE_STEPS = ("schema", "generate", "load", "validate", "analyze")
+REPRODUCE_STEPS = (
+    "schema", "bootstrap", "generate", "load", "finalize", "validate", "analyze", "run",
+)
 
 # psql for running a script. PSQL_ARGS is shaped for single queries whose rows
 # are parsed; a script's output is for the operator.
 PSQL_SCRIPT_ARGS = ("-X", "-w", "-v", "ON_ERROR_STOP=1")
-
-
-def iter_target_sql_constants():
-    """Yield (name, sql) for every module-level TARGET_SQL_* constant."""
-    for name, value in sorted(globals().items()):
-        if name.startswith("TARGET_SQL_") and isinstance(value, str):
-            yield name, value
-
-
-def audit_target_sql(sql: str) -> list:
-    """Return every safety violation in one target-side statement.
-
-    A different rule from audit_sql(), because these address a reproduction the
-    operator built rather than a source this tool was pointed at. Refreshing
-    that target's planner statistics is the right thing to do and is allowed.
-    Scanning a table still is not -- a loaded reproduction can be very large,
-    and nothing here needs a row count -- and neither is computing statistics
-    that the source did not have.
-    """
-    violations = []
-    normalized = " ".join(sql.split()).upper().replace(" (", "(")
-    for token in ("COUNT(", "CREATE STATISTICS"):
-        if token in normalized:
-            violations.append(f"contains forbidden token {token!r}")
-    if CREDENTIALED_URL.search(sql):
-        violations.append("contains a credentialed connection URL")
-    return violations
 
 
 def build_target_config(args, env: dict | None = None) -> PostgresConfig:
@@ -5541,8 +6822,13 @@ def build_target_config(args, env: dict | None = None) -> PostgresConfig:
     timeout = getattr(args, "timeout", DEFAULT_REPRODUCE_TIMEOUT)
     if timeout <= 0:
         raise ConfigError("--timeout must be a positive number of seconds")
+    libpq = parse_connection_url(url)
+    # An explicit flag wins, then an application_name in the URL, then ours.
+    libpq["PGAPPNAME"] = (
+        getattr(args, "datagen_app_name", None) or libpq.get("PGAPPNAME") or DATAGEN_APP_NAME
+    )
     return PostgresConfig(
-        env=parse_connection_url(url),
+        env=libpq,
         output=Path("."),
         psql_path=getattr(args, "psql_path", "psql"),
         dbworkload_path=getattr(args, "dbworkload_path", "dbworkload"),
@@ -5550,11 +6836,20 @@ def build_target_config(args, env: dict | None = None) -> PostgresConfig:
     )
 
 
-def selected_steps(spec: str | None) -> list:
-    """Resolve a --steps selection, keeping dependency order whatever was typed."""
+def selected_steps(spec: str | None, run: bool = False) -> list:
+    """Resolve a --steps selection, keeping dependency order whatever was typed.
+
+    No selection builds the dataset and stops: the run step is load on the
+    target for minutes, so it is named in --steps or asked for with --run.
+    """
     if not spec:
-        return list(REPRODUCE_STEPS)
+        wanted = {step for step in REPRODUCE_STEPS if step != "run"}
+        if run:
+            wanted.add("run")
+        return [step for step in REPRODUCE_STEPS if step in wanted]
     wanted = {part.strip() for part in spec.split(",") if part.strip()}
+    if run:
+        wanted.add("run")
     unknown = sorted(wanted - set(REPRODUCE_STEPS))
     if unknown:
         raise ConfigError(
@@ -5615,6 +6910,7 @@ def _reproduce_schema(kit: Path, manifest: dict, config: PostgresConfig) -> None
 
 
 def _reproduce_generate(kit: Path, manifest: dict, config: PostgresConfig, regenerate) -> None:
+    kit = Path(kit).resolve()
     csv_dir = kit / "csv"
     existing = sorted(csv_dir.glob("*.tsv")) if csv_dir.is_dir() else []
     if existing and not regenerate:
@@ -5631,6 +6927,8 @@ def _reproduce_generate(kit: Path, manifest: dict, config: PostgresConfig, regen
         ],
         config,
         "dbworkload",
+        # The yaml's `type: custom` paths are relative to the kit.
+        cwd=str(kit),
     )
 
 
@@ -5715,6 +7013,191 @@ def _reproduce_analyze(manifest: dict, config: PostgresConfig) -> None:
         run_psql(TARGET_SQL_ANALYZE.format(table=f"{schema}.{table}"), config)
 
 
+# The steps after the load that need the kit's workload.py, and the workload
+# run itself. bootstrap and finalize are no-ops for a stub, so they belong in
+# the default sequence; run is minutes of load on the target and is only ever
+# asked for.
+WORKLOAD_STEPS = ("bootstrap", "finalize", "run")
+
+DEFAULT_RUN_DURATION = 300
+
+# application_name for each phase against a target, so the database's own
+# statement statistics separate building the reproduction from exercising it:
+# schema, load, validation, ANALYZE, bootstrap and finalize are one; the
+# workload run that verifies the result is the other.
+DATAGEN_APP_NAME = "dbprofiler-datagen"
+VERIFY_APP_NAME = "dbprofiler-verify"
+DEFAULT_RUN_CONCURRENCY = 32
+
+# The flag a workload.py sets to say loop() does real work. A kit generated
+# before the flag existed is judged by its stub banner instead.
+_WORKLOAD_STUB_FLAG = re.compile(r"(?m)^WORKLOAD_IS_STUB\s*=\s*(True|False)\b")
+
+# The non-secret connection settings a workload child can be handed on its
+# command line. User and password stay in the environment.
+_CHILD_URI_PARAMS = ("sslmode", "sslrootcert", "sslcert", "connect_timeout")
+
+
+def workload_is_stub(path: Path) -> bool:
+    """True while a kit's workload.py has not been made to do anything."""
+    text = Path(path).read_text(encoding="utf-8")
+    flag = _WORKLOAD_STUB_FLAG.search(text)
+    if flag:
+        return flag.group(1) == "True"
+    return "THIS FILE IS A STUB" in text
+
+
+def run_total_ops(output: str) -> int:
+    """Transactions a dbworkload run completed, from its last __cycle__ row.
+
+    A worker whose every transaction raises never finishes a cycle, so no
+    __cycle__ row is printed at all -- which is how a stub workload used to
+    report success while doing nothing.
+    """
+    total = 0
+    for line in output.splitlines():
+        if "__cycle__" not in line:
+            continue
+        numbers = re.findall(r"\d[\d,]*", line.split("__cycle__", 1)[1])
+        if len(numbers) >= 2:
+            total = int(numbers[1].replace(",", ""))
+    return total
+
+
+def run_completed_names(output: str) -> set:
+    """Transaction functions with a row in dbworkload's final report."""
+    names = set()
+    for line in output.splitlines():
+        fields = [f.strip() for f in line.split("\u2502")]
+        if len(fields) > 3 and fields[1].isdigit():
+            names.add(fields[2])
+    return names
+
+
+def kit_shape_names(path: Path) -> list:
+    """The shape names in a workload.py's SHAPES, or [] if it has none to read."""
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    for node in tree.body:
+        target = getattr(node, "target", None) or (getattr(node, "targets", None) or [None])[0]
+        if getattr(target, "id", None) == "SHAPES" and getattr(node, "value", None):
+            try:
+                return [str(shape[0]) for shape in ast.literal_eval(node.value)]
+            except (ValueError, TypeError, IndexError):
+                return []
+    return []
+
+
+def workload_child(config: PostgresConfig, schema: str) -> tuple[PostgresConfig, str]:
+    """A config and URI for a child that runs the kit's workload.py.
+
+    search_path goes in as a connection default (PGOPTIONS, and options= in the
+    URI for dbworkload) because dbworkload calls setup() once per thread: a
+    connection it reopens after an error never sees a SET again. The URI names
+    only where to connect; who connects stays in PGUSER and PGPASSWORD.
+    """
+    option = f"-csearch_path={schema}"
+    child = dataclasses.replace(config, env={**config.env, "PGOPTIONS": option})
+    env = child.env
+    netloc = env.get("PGHOST", "")
+    if env.get("PGPORT"):
+        netloc += f":{env['PGPORT']}"
+    query = {
+        key: env[LIBPQ_QUERY_PARAMS[key]]
+        for key in _CHILD_URI_PARAMS
+        if env.get(LIBPQ_QUERY_PARAMS[key])
+    }
+    query["options"] = option
+    uri = urllib.parse.urlunsplit((
+        "postgresql",
+        netloc,
+        "/" + urllib.parse.quote(env.get("PGDATABASE", "")),
+        urllib.parse.urlencode(query, quote_via=urllib.parse.quote, safe="/"),
+        "",
+    ))
+    return child, uri
+
+
+def kit_python(config: PostgresConfig) -> str:
+    """The interpreter that runs workload.py: the one dbworkload runs on.
+
+    workload.py needs psycopg, and dbworkload's postgres driver depends on it,
+    so dbworkload's own interpreter is the one guaranteed to have it. PYTHON
+    overrides, as it does for reproduce.sh.
+    """
+    if os.environ.get("PYTHON"):
+        return os.environ["PYTHON"]
+    located = shutil.which(config.dbworkload_path)
+    if located:
+        try:
+            with open(located, encoding="utf-8", errors="replace") as handle:
+                first = handle.readline().strip()
+        except OSError:
+            first = ""
+        if first.startswith("#!/") and " " not in first:
+            return first[2:]
+    return sys.executable
+
+
+def _reproduce_workload_script(kit: Path, manifest: dict, config: PostgresConfig, step: str):
+    child, uri = workload_child(config, manifest["schema"])
+    progress(f"workload.py {step}")
+    output = run_command(
+        [kit_python(config), str(kit / KIT_WORKLOAD), step, uri], child, f"workload.py {step}"
+    )
+    for line in output.splitlines():
+        if line.strip():
+            progress(line.strip())
+
+
+def _reproduce_run(kit: Path, manifest: dict, config: PostgresConfig, args) -> None:
+    workload = kit / KIT_WORKLOAD
+    if workload_is_stub(workload):
+        raise ConfigError(
+            f"{workload} is still a stub (WORKLOAD_IS_STUB = True), so a run would do "
+            "nothing and look like it worked. Implement loop() and set the flag to False, "
+            "or regenerate from a bundle that carries pg_stat_statements for a draft."
+        )
+    duration = int(getattr(args, "duration", DEFAULT_RUN_DURATION))
+    concurrency = int(getattr(args, "concurrency", DEFAULT_RUN_CONCURRENCY))
+    child, uri = workload_child(config, manifest["schema"])
+    progress(f"running the workload: {concurrency} workers for {duration}s")
+    output = run_command(
+        [
+            config.dbworkload_path, "run",
+            "-w", str(workload),
+            "--uri", uri,
+            "--driver", "postgres",
+            "-c", str(concurrency),
+            "-d", str(duration),
+            "-a", getattr(args, "verify_app_name", None) or VERIFY_APP_NAME,
+        ],
+        dataclasses.replace(child, timeout=max(config.timeout, duration + 600)),
+        "dbworkload",
+    )
+    total = run_total_ops(output)
+    if total == 0:
+        raise CommandError(
+            "the workload ran but completed no transaction; every one failed. Run "
+            "reproduce.sh --start-at run to watch the errors as they happen."
+        )
+    for line in output.splitlines():
+        if line.startswith("\u2502"):
+            progress(line)
+    progress(f"{total:,} transactions completed")
+    # dbworkload logs a failing transaction and carries on, so one shape can
+    # fail every time while the others keep the total healthy.
+    missing = [n for n in kit_shape_names(workload) if n not in run_completed_names(output)]
+    if missing:
+        progress(
+            "warning: " + ", ".join(missing) + " never completed a transaction. Either "
+            "every attempt failed, or the shape is too rare to be picked in a run this "
+            "short; reproduce.sh --start-at run shows any errors as they happen"
+        )
+
+
 def run_reproduce(args) -> int:
     """Collect, derive and load as far as the operator's arguments require."""
     start = reproduce_start(getattr(args, "kit", None), getattr(args, "bundle", None))
@@ -5760,7 +7243,7 @@ def run_reproduce(args) -> int:
         kit = Path(args.kit)
 
     manifest = read_kit_manifest(kit)
-    steps = selected_steps(getattr(args, "steps", None))
+    steps = selected_steps(getattr(args, "steps", None), getattr(args, "run", False))
     config = build_target_config(args)
 
     progress(f"kit {kit} -> schema {manifest['schema']}, steps: {', '.join(steps)}")
@@ -5775,10 +7258,60 @@ def run_reproduce(args) -> int:
             _reproduce_validate(manifest, config)
         elif step == "analyze":
             _reproduce_analyze(manifest, config)
+        elif step in ("bootstrap", "finalize"):
+            _reproduce_workload_script(kit, manifest, config, step)
+        elif step == "run":
+            _reproduce_run(kit, manifest, config, args)
 
     progress("done")
     print(kit)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Collector build
+# ---------------------------------------------------------------------------
+# dbprofiler-collect.py is what a customer runs against their source: this file
+# with every line between the markers below removed -- kit generation,
+# reproduction, the subcommands that reach them, and this builder. Nothing is
+# added, so each of its lines is a line of this file, in order, and a reviewer
+# who has read this file has read it. It is generated, committed, and checked
+# current by the unit suite; edit this file and rebuild, never the output.
+
+COLLECTOR_NAME = "dbprofiler-collect.py"
+COLLECTOR_EXCLUDE_BEGIN = "# collector: exclude-begin"
+COLLECTOR_EXCLUDE_END = "# collector: exclude-end"
+
+
+def collector_source(source: str) -> str:
+    """The collector's text: source minus every marked region. Raises on bad markers."""
+    kept, excluding = [], False
+    for number, line in enumerate(source.splitlines(keepends=True), 1):
+        marker = line.strip()
+        if marker == COLLECTOR_EXCLUDE_BEGIN:
+            if excluding:
+                raise ValueError(f"line {number}: exclude-begin inside an excluded region")
+            excluding = True
+        elif marker == COLLECTOR_EXCLUDE_END:
+            if not excluding:
+                raise ValueError(f"line {number}: exclude-end without an exclude-begin")
+            excluding = False
+        elif not excluding:
+            kept.append(line)
+    if excluding:
+        raise ValueError("an excluded region is never closed")
+    text = "".join(kept)
+    compile(text, COLLECTOR_NAME, "exec")
+    return text
+
+
+def build_collector(path: str) -> int:
+    Path(path).write_text(collector_source(own_source()), encoding="utf-8")
+    print(path)
+    return 0
+
+
+# collector: exclude-end
 
 
 # ---------------------------------------------------------------------------
@@ -5902,6 +7435,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="audit this file's own SQL against the safety boundary and exit",
     )
 
+    # collector: exclude-begin
+    parser.add_argument(
+        "--build-collector",
+        metavar="PATH",
+        help=f"write the customer-facing collector ({COLLECTOR_NAME}) to PATH and exit",
+    )
+    # collector: exclude-end
+
     # Not required: --check-safety and --version are valid without a subcommand.
     subparsers = parser.add_subparsers(dest="command", metavar="SOURCE")
 
@@ -5959,6 +7500,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"per-command timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS})",
     )
 
+    # collector: exclude-begin
     generate = subparsers.add_parser(
         "generate",
         help="build a dbworkload generation kit from a bundle",
@@ -6095,6 +7637,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma-separated subset of: " + ", ".join(REPRODUCE_STEPS),
     )
     reproduce.add_argument(
+        "--run",
+        action="store_true",
+        help="run the kit's workload against the target after building it",
+    )
+    reproduce.add_argument(
+        "--duration", type=int, default=DEFAULT_RUN_DURATION, metavar="SECONDS",
+        help=f"how long the run step drives the workload (default: {DEFAULT_RUN_DURATION})",
+    )
+    reproduce.add_argument(
+        "--concurrency", type=int, default=DEFAULT_RUN_CONCURRENCY, metavar="N",
+        help=f"workers for the run step (default: {DEFAULT_RUN_CONCURRENCY})",
+    )
+    reproduce.add_argument(
+        "--datagen-app-name", metavar="NAME",
+        help="application_name for building the target: schema, load, validate, "
+             f"analyze (default: the URL's application_name, else {DATAGEN_APP_NAME})",
+    )
+    reproduce.add_argument(
+        "--verify-app-name", metavar="NAME",
+        help=f"application_name for the workload run (default: {VERIFY_APP_NAME})",
+    )
+    reproduce.add_argument(
         "--regenerate",
         action="store_true",
         help="rebuild the TSV files even if the kit's csv directory is populated",
@@ -6118,6 +7682,7 @@ def build_parser() -> argparse.ArgumentParser:
             "is not a catalog query; the collector's timeout would abort one"
         ),
     )
+    # collector: exclude-end
 
     return parser
 
@@ -6129,12 +7694,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_safety:
         return check_safety()
 
-    if args.command in ("postgres", "generate", "reproduce"):
-        runner = {
-            "postgres": run_postgres,
-            "generate": run_generate,
-            "reproduce": run_reproduce,
-        }[args.command]
+    runners = {"postgres": run_postgres}
+    # collector: exclude-begin
+    if args.build_collector:
+        return build_collector(args.build_collector)
+    runners.update(generate=run_generate, reproduce=run_reproduce)
+    # collector: exclude-end
+
+    if args.command in runners:
+        runner = runners[args.command]
         try:
             return runner(args)
         except DbprofilerError as error:
