@@ -1,0 +1,6 @@
+query
+SELECT id FROM orders@orders_status_idx WHERE status = _
+"SELECT * FROM shop.app.""Audit Log""@""Audit ts"" WHERE ts > _"
+"SELECT id FROM coupons@{FORCE_INDEX=coupons_code_key,ASC} WHERE code = _"
+SELECT * FROM customers@customers_pkey WHERE id = _
+SELECT * FROM unknown_table@line_items_sku_idx WHERE sku = _

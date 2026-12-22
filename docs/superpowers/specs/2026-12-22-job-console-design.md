@@ -168,7 +168,9 @@ across nodes and one big file loads on one node.
 Measured on v25.4.0: `CREATE INDEX` triggers an automatic full statistics refresh of the
 table about a minute later. With the table setting
 `sql_stats_automatic_collection_enabled = false`, it does not. Turning the setting back on
-does not trigger a refresh. Statistics are kept per column, and a rebuilt index has the same
+does not trigger a refresh. One exception, also measured: a table created moments
+earlier still gets its first automatic refresh after the setting is turned off; a table that
+already has automatic statistics does not. Statistics are kept per column, and a rebuilt index has the same
 columns, so existing statistics stay valid and the swap need not wait.
 
 For a large or huge table with two or more indexes, the planner emits a small graph:

@@ -144,30 +144,30 @@ jobconsole/
 **Files:** `processors/index_rebuild/planner.py`, `tests/unit/test_planner.py`,
 `tests/fixtures/table_indexes.csv`, `tests/fixtures/span_stats.csv`.
 
-- [ ] From fixtures, produce one task per secondary index with impact JSON and
+- [x] From fixtures, produce one task per secondary index with impact JSON and
       `resource_keys = ["table:<id>"]`; primary keys are skipped.
-- [ ] Table bytes from span stats; row counts from statistics only when present.
-- [ ] Hinted indexes flagged from a statement-statistics fixture.
-- [ ] Large or huge tables with two or more indexes get the statistics graph (off, rebuilds,
+- [x] Table bytes from span stats; row counts from statistics only when present.
+- [x] Hinted indexes flagged from a statement-statistics fixture.
+- [x] Large or huge tables with two or more indexes get the statistics graph (off, rebuilds,
       restore), unless automatic statistics are already off for the table or the cluster.
       The restore task records the exact original form (`RESET` or explicit value).
-- [ ] Dry-run plan output: every task in order with size, flags and ETA.
+- [x] Dry-run plan output: every task in order with size, flags and ETA.
 
 ## Task 7: Index-rebuild executor
 
 **Files:** `processors/index_rebuild/executor.py`, `tests/unit/test_executor.py`,
 `tests/integration/test_rebuild.py`.
 
-- [ ] The six steps as separate idempotent functions; each starts by detecting whether it
+- [x] The six steps as separate idempotent functions; each starts by detecting whether it
       already happened (for example `__rb` exists and is public).
-- [ ] Swap runs in its own session: `SET autocommit_before_ddl = false`,
+- [x] Swap runs in its own session: `SET autocommit_before_ddl = false`,
       `BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE`, both renames, `COMMIT`.
-- [ ] Integration test: pollers run a hinted query in a loop while 20 swaps run; zero
+- [x] Integration test: pollers run a hinted query in a loop while 20 swaps run; zero
       "index not found" errors. A control run with plain renames under
       `autocommit_before_ddl = true` shows errors, proving the test can fail.
-- [ ] Integration test: kill the executor after each step in turn; a re-run finishes with no
+- [x] Integration test: kill the executor after each step in turn; a re-run finishes with no
       leftover `__rb` or `__rb_old` index and the original definition intact.
-- [ ] Integration test: statistics graph turns collection off, the rebuild triggers no refresh,
+- [x] Integration test: statistics graph turns collection off, the rebuild triggers no refresh,
       and the restore puts back the original form.
 
 ## Task 8: Lanes and admission

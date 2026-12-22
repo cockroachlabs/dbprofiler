@@ -10,6 +10,9 @@ as table and index names, go through quote_ident() and nothing else.
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
+
 
 def quote_ident(name: str) -> str:
     """Quote one SQL identifier: wrap it in double quotes and double any inside it."""
@@ -18,6 +21,88 @@ def quote_ident(name: str) -> str:
     if "\x00" in name:
         raise ValueError("an identifier cannot contain a NUL byte")
     return '"' + name.replace('"', '""') + '"'
+
+
+def qualified_name(*parts: str) -> str:
+    """A dotted name with every part quoted: qualified_name("db", "public", "t")."""
+    return ".".join(quote_ident(p) for p in parts)
+
+
+_PLAIN_IDENT = re.compile(r"^[a-z_][a-z0-9_$]*$")
+
+
+def display_ident(name: str) -> str:
+    """A name as CockroachDB prints it: bare when it is a plain lower-case name, quoted
+    otherwise. For people to read; statements use quote_ident()."""
+    return name if _PLAIN_IDENT.match(name) else quote_ident(name)
+
+
+# --- Index definitions ----------------------------------------------------------------
+# An index rebuild copies an index from the definition CockroachDB itself prints in
+# crdb_internal.table_indexes.create_statement. The definition is parsed, checked
+# against the catalog's own names, and put back together around quoted identifiers;
+# only the part after the table name is kept verbatim.
+
+_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_CREATE_INDEX = re.compile(
+    r"^CREATE (?P<unique>UNIQUE )?(?P<kind>(?:INVERTED |VECTOR )?)INDEX "
+    rf"(?P<name>{_IDENT}) ON (?P<schema>{_IDENT})\.(?P<table>{_IDENT}) "
+    r"(?P<definition>\(.*)$",
+    re.DOTALL,
+)
+_STORING = re.compile(r"\) STORING \((?P<cols>[^)]*)\)")
+_PARTIAL = re.compile(r"\) WHERE ")
+
+
+def unquote_ident(text: str) -> str:
+    if text.startswith('"'):
+        return text[1:-1].replace('""', '"')
+    return text
+
+
+@dataclass(frozen=True)
+class IndexDefinition:
+    unique: bool
+    kind: str  # "", "INVERTED " or "VECTOR "
+    name: str
+    schema: str
+    table: str
+    definition: str  # columns onward, verbatim: "(a ASC) STORING (b) WHERE ..."
+
+    @property
+    def partial(self) -> bool:
+        return bool(_PARTIAL.search(self.definition))
+
+    @property
+    def storing(self) -> list[str]:
+        m = _STORING.search(self.definition)
+        if not m:
+            return []
+        return [unquote_ident(c.strip()) for c in m.group("cols").split(",")]
+
+    def same_shape(self, other: IndexDefinition) -> bool:
+        """The same index on the same table, whatever its name."""
+        return (self.unique, self.kind, self.schema, self.table, self.definition) == (
+            other.unique,
+            other.kind,
+            other.schema,
+            other.table,
+            other.definition,
+        )
+
+
+def parse_create_index(statement: str) -> IndexDefinition:
+    m = _CREATE_INDEX.match(statement)
+    if not m:
+        raise ValueError(f"not a CREATE INDEX statement this console can copy: {statement!r}")
+    return IndexDefinition(
+        unique=bool(m.group("unique")),
+        kind=m.group("kind"),
+        name=unquote_ident(m.group("name")),
+        schema=unquote_ident(m.group("schema")),
+        table=unquote_ident(m.group("table")),
+        definition=m.group("definition"),
+    )
 
 
 # --- Jobs the console started ---------------------------------------------------------
@@ -250,3 +335,177 @@ SELECT s.node_id,
   FROM crdb_internal.kv_store_status AS s
   JOIN crdb_internal.kv_node_status AS n ON n.node_id = s.node_id
  ORDER BY s.node_id, s.store_id"""
+
+
+# --- Target cluster: index-rebuild planner --------------------------------------------
+# Read-only catalog and statistics queries, run in the database being planned. None
+# of them reads a customer table: sizes come from span statistics, which sum counters
+# each range already keeps, and row counts only from existing table statistics.
+
+SQL_PLANNER_LIST_TABLES = """
+SELECT t.table_id,
+       t.parent_id AS database_id,
+       t.database_name,
+       t.schema_name,
+       t.name AS table_name,
+       COALESCE(array_to_string(c.reloptions, ','), '') AS reloptions,
+       s.estimated_row_count
+  FROM crdb_internal.tables AS t
+  LEFT JOIN pg_catalog.pg_class AS c ON c.oid = t.table_id::OID
+  LEFT JOIN crdb_internal.table_row_statistics AS s ON s.table_id = t.table_id
+ WHERE t.database_name = current_database()
+   AND t.state = 'PUBLIC'
+   AND t.drop_time IS NULL
+ ORDER BY t.table_id"""
+
+SQL_PLANNER_LIST_INDEXES = """
+SELECT i.descriptor_id AS table_id,
+       i.index_id,
+       i.index_name,
+       i.index_type,
+       i.is_unique,
+       i.is_inverted,
+       i.is_sharded,
+       i.visibility,
+       i.create_statement
+  FROM crdb_internal.table_indexes AS i
+  JOIN crdb_internal.tables AS t ON t.table_id = i.descriptor_id
+ WHERE t.database_name = current_database()
+ ORDER BY i.descriptor_id, i.index_id"""
+
+# One row per table (index_id NULL) and one per secondary index. Both come from
+# crdb_internal.tenant_span_stats: the table form takes the database ID, the index
+# form takes each index's key span. Needs the VIEWACTIVITY system privilege.
+SQL_PLANNER_SPAN_STATS = """
+WITH spans AS (
+  SELECT i.descriptor_id AS table_id,
+         i.index_id,
+         crdb_internal.index_span(i.descriptor_id, i.index_id) AS span
+    FROM crdb_internal.table_indexes AS i
+    JOIN crdb_internal.tables AS t ON t.table_id = i.descriptor_id
+   WHERE t.database_name = current_database()
+     AND i.index_type = 'secondary'
+)
+SELECT spans.table_id,
+       spans.index_id,
+       (st.stats->'approximate_total_stats'->>'live_bytes')::INT8 AS live_bytes
+  FROM spans
+  JOIN crdb_internal.tenant_span_stats(ARRAY(SELECT (span[1], span[2]) FROM spans)) AS st
+    ON st.start_key = spans.span[1]
+UNION ALL
+SELECT table_id, NULL, live_bytes
+  FROM crdb_internal.tenant_span_stats(
+         (SELECT id FROM crdb_internal.databases WHERE name = current_database())::INT8)
+ORDER BY 1, 2"""
+
+# Statement fingerprints that name an index with table@index. Fingerprints replace
+# literals with placeholders, so the text carries no row values.
+SQL_PLANNER_HINTED_QUERIES = """
+SELECT DISTINCT metadata->>'query' AS query
+  FROM crdb_internal.statement_statistics
+ WHERE metadata->>'db' = current_database()
+   AND app_name NOT LIKE '$ internal%'
+   AND strpos(metadata->>'query', '@') > 0"""
+
+SQL_PLANNER_CLUSTER_AUTO_STATS = "SHOW CLUSTER SETTING sql.stats.automatic_collection.enabled"
+
+
+# --- Target cluster: index-rebuild executor -------------------------------------------
+# What the executor reads to find out how far a task already got. Every step starts
+# with these, so a re-run after a crash picks up where the last run stopped.
+
+SQL_CURRENT_DATABASE = "SELECT current_database()"
+
+SQL_EXEC_TABLE_INDEXES = """
+SELECT index_id, index_name, index_type, visibility, create_statement
+  FROM crdb_internal.table_indexes
+ WHERE descriptor_id = %s
+ ORDER BY index_id"""
+
+# Schema changes in flight on one table, including indexes still being built, which
+# table_indexes does not list until they are public.
+SQL_EXEC_SCHEMA_CHANGES = """
+SELECT type, target_name, state, direction
+  FROM crdb_internal.schema_changes
+ WHERE table_id = %s"""
+
+# The schema-change jobs whose description names an index; newest first. Used only to
+# learn the ID of the job the console's own CREATE INDEX started.
+SQL_EXEC_INDEX_JOBS = """
+SELECT job_id, description, status
+  FROM crdb_internal.jobs
+ WHERE job_type = 'NEW SCHEMA CHANGE'
+   AND strpos(description, %s) > 0
+ ORDER BY created DESC"""
+
+SQL_EXEC_TABLE_OPTIONS = """
+SELECT COALESCE(array_to_string(reloptions, ','), '')
+  FROM pg_catalog.pg_class
+ WHERE oid = %s::OID"""
+
+SQL_EXEC_STORE_SPACE = """
+SELECT node_id, store_id, capacity, available
+  FROM crdb_internal.kv_store_status
+ ORDER BY node_id, store_id"""
+
+# Statements that change the target. Identifiers are filled in only by the builder
+# functions below, which quote every one of them; nothing else formats these.
+
+SQL_CREATE_INDEX_COPY = "CREATE {unique}{kind}INDEX {name} ON {table} {definition}"
+SQL_ALTER_INDEX_VISIBILITY = "ALTER INDEX {table}@{index} VISIBILITY {visibility}"
+SQL_RENAME_INDEX = "ALTER INDEX {table}@{index} RENAME TO {new_name}"
+SQL_DROP_INDEX = "DROP INDEX {table}@{index} RESTRICT"
+SQL_TABLE_AUTO_STATS_SET = (
+    "ALTER TABLE {table} SET (sql_stats_automatic_collection_enabled = {value})"
+)
+SQL_TABLE_AUTO_STATS_RESET = "ALTER TABLE {table} RESET (sql_stats_automatic_collection_enabled)"
+
+# The swap: both renames in one serializable transaction, in a session of the
+# console's own where DDL does not commit the transaction around it. Readers then see
+# the old index under the name or the new one, never neither.
+SQL_SWAP_SESSION_SETUP = "SET autocommit_before_ddl = false"
+SQL_BEGIN_SERIALIZABLE = "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+SQL_COMMIT = "COMMIT"
+SQL_ROLLBACK = "ROLLBACK"
+
+TableName = tuple[str, str, str]  # database, schema, table
+
+
+def create_index_copy(definition: IndexDefinition, *, database: str, copy_name: str) -> str:
+    """CREATE INDEX for a copy of `definition` named copy_name, on the fully qualified
+    table the definition names."""
+    return SQL_CREATE_INDEX_COPY.format(
+        unique="UNIQUE " if definition.unique else "",
+        kind=definition.kind,
+        name=quote_ident(copy_name),
+        table=qualified_name(database, definition.schema, definition.table),
+        definition=definition.definition,
+    )
+
+
+def alter_index_visibility(table: TableName, index: str, visibility: float) -> str:
+    if not 0.0 <= visibility <= 1.0:
+        raise ValueError(f"visibility must be between 0 and 1: {visibility}")
+    return SQL_ALTER_INDEX_VISIBILITY.format(
+        table=qualified_name(*table), index=quote_ident(index), visibility=f"{visibility:.2f}"
+    )
+
+
+def rename_index(table: TableName, index: str, new_name: str) -> str:
+    return SQL_RENAME_INDEX.format(
+        table=qualified_name(*table), index=quote_ident(index), new_name=quote_ident(new_name)
+    )
+
+
+def drop_index(table: TableName, index: str) -> str:
+    return SQL_DROP_INDEX.format(table=qualified_name(*table), index=quote_ident(index))
+
+
+def set_table_auto_stats(table: TableName, enabled: bool) -> str:
+    return SQL_TABLE_AUTO_STATS_SET.format(
+        table=qualified_name(*table), value="true" if enabled else "false"
+    )
+
+
+def reset_table_auto_stats(table: TableName) -> str:
+    return SQL_TABLE_AUTO_STATS_RESET.format(table=qualified_name(*table))
