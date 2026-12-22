@@ -24,6 +24,15 @@ TASK_STATES = (
 # What an operator or the controller may ask a task to become. The task's real state
 # follows when the controller next acts on it.
 DESIRED_STATES = ("running", "paused", "cancelled")
+# States a task never leaves.
+FINISHED_STATES = ("succeeded", "failed", "skipped", "cancelled")
+
+# A run is planned until its dry-run plan is approved, then running until it finishes,
+# is cancelled, or is stopped by the health rules (a stopped run waits for a person).
+RUN_STATES = ("planned", "running", "stopped", "cancelled", "finished")
+# What an operator may ask a run to become. "held" admits nothing new and lets running
+# work continue; "paused" pauses running work too.
+RUN_DESIRED_STATES = ("running", "held", "paused", "cancelled")
 
 # A task in one of these states holds its resource keys: no other task sharing a key
 # may start. A paused index build still has its schema change in flight.
@@ -38,6 +47,18 @@ def check_size_class(size_class: str) -> None:
 def check_task_state(state: str) -> None:
     if state not in TASK_STATES:
         raise ValueError(f"unknown task state {state!r}; expected one of {TASK_STATES}")
+
+
+def check_run_state(state: str) -> None:
+    if state not in RUN_STATES:
+        raise ValueError(f"unknown run state {state!r}; expected one of {RUN_STATES}")
+
+
+def check_run_desired_state(state: str) -> None:
+    if state not in RUN_DESIRED_STATES:
+        raise ValueError(
+            f"unknown run desired state {state!r}; expected one of {RUN_DESIRED_STATES}"
+        )
 
 
 def check_desired_state(state: str) -> None:
@@ -75,6 +96,7 @@ class Task:
     desired_state: str | None
     current_step: str | None
     attempts: int
+    crdb_job_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

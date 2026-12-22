@@ -175,24 +175,24 @@ jobconsole/
 **Files:** `controller/lanes.py`, `controller/admission.py`, `tests/unit/test_lanes.py`,
 `tests/unit/test_admission.py`.
 
-- [ ] Caps huge 1, large 2, medium 4, small 8; start at half; +1 slot after 10 healthy minutes
+- [x] Caps huge 1, large 2, medium 4, small 8; start at half; +1 slot after 10 healthy minutes
       to the lane with most queued work; halve on pause; pause order huge then large.
-- [ ] Admission rejects a task that would breach the disk floor, the memory share
+- [x] Admission rejects a task that would breach the disk floor, the memory share
       (buffer size x running backfills), the next blackout, or a held resource key; each
       rejection has a reason.
-- [ ] A schema change the console did not start locks its table.
+- [x] A schema change the console did not start locks its table.
 
 ## Task 9: Controller loop
 
 **Files:** `controller/loop.py`, `tests/unit/test_loop.py`, `tests/integration/test_loop.py`.
 
-- [ ] One tick: read health, reconcile desired states, shed or admit, run the next step of each
+- [x] One tick: read health, reconcile desired states, shed or admit, run the next step of each
       admitted task, write events.
-- [ ] Pause loop: up to 3 re-checks (2 min, 5 min for disk I/O), resume or stop; the same
+- [x] Pause loop: up to 3 re-checks (2 min, 5 min for disk I/O), resume or stop; the same
       build paused 3 times stops the run.
-- [ ] Stop: pause own jobs, restore table settings, make hidden old indexes visible, alert.
-- [ ] Loss of the control database for two intervals pauses own jobs and exits.
-- [ ] Unit tests drive the loop with a fake clock, fake metrics and a fake executor.
+- [x] Stop: pause own jobs, restore table settings, make hidden old indexes visible, alert.
+- [x] Loss of the control database for two intervals pauses own jobs and exits.
+- [x] Unit tests drive the loop with a fake clock, fake metrics and a fake executor.
 
 ## Task 10: Preflight
 

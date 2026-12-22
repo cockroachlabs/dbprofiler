@@ -107,6 +107,7 @@ def _task(row: Sequence[Any]) -> model.Task:
         desired_state=row[9],
         current_step=row[10],
         attempts=row[11],
+        crdb_job_ids=tuple(int(j) for j in row[12]),
     )
 
 
@@ -170,6 +171,42 @@ def set_task_state(conn: psycopg.Connection, task_id: UUID, state: str) -> None:
 def set_task_desired_state(conn: psycopg.Connection, task_id: UUID, state: str) -> None:
     model.check_desired_state(state)
     conn.execute(sql.SQL_CONTROL_SET_TASK_DESIRED_STATE, (state, task_id))
+
+
+def list_run_tasks(conn: psycopg.Connection, run_id: UUID) -> list[model.Task]:
+    return [_task(r) for r in conn.execute(sql.SQL_CONTROL_LIST_RUN_TASKS, (run_id,))]
+
+
+def set_task_step(
+    conn: psycopg.Connection, task_id: UUID, step: str | None, job_ids: Sequence[int]
+) -> None:
+    conn.execute(sql.SQL_CONTROL_SET_TASK_STEP, (step, list(job_ids), task_id))
+
+
+def fail_task(conn: psycopg.Connection, task_id: UUID, error: str) -> None:
+    conn.execute(sql.SQL_CONTROL_FAIL_TASK, (error, task_id))
+
+
+def get_run(conn: psycopg.Connection, run_id: UUID) -> tuple[str, str | None]:
+    """(state, desired_state) of a run."""
+    row = conn.execute(sql.SQL_CONTROL_GET_RUN, (run_id,)).fetchone()
+    if row is None:
+        raise KeyError(run_id)
+    return row[0], row[1]
+
+
+def set_run_state(conn: psycopg.Connection, run_id: UUID, state: str) -> None:
+    model.check_run_state(state)
+    conn.execute(sql.SQL_CONTROL_SET_RUN_STATE, (state, run_id))
+
+
+def set_run_desired_state(conn: psycopg.Connection, run_id: UUID, state: str) -> None:
+    model.check_run_desired_state(state)
+    conn.execute(sql.SQL_CONTROL_SET_RUN_DESIRED_STATE, (state, run_id))
+
+
+def set_cluster_health(conn: psycopg.Connection, cluster_id: UUID, level: str) -> None:
+    conn.execute(sql.SQL_CONTROL_SET_CLUSTER_HEALTH, (level, cluster_id))
 
 
 def list_ready_tasks(conn: psycopg.Connection, run_id: UUID) -> list[model.Task]:

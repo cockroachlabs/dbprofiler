@@ -72,9 +72,33 @@ def test_estimated_seconds_round_up_and_are_at_least_one():
 def test_block_json_is_the_spec_shape_and_round_trips():
     block = sizing.size_index_rebuild(table_bytes=11_500_000_000, index_bytes=900_000_000)
     data = block.to_json()
-    assert set(data) == {"size_class", "work_bytes", "est_seconds", "reason"}
+    assert set(data) == {
+        "size_class",
+        "work_bytes",
+        "est_seconds",
+        "reason",
+        "disk_bytes",
+        "backfill",
+    }
     assert isinstance(data["work_bytes"], int) and isinstance(data["est_seconds"], int)
+    assert isinstance(data["disk_bytes"], int) and isinstance(data["backfill"], bool)
     assert sizing.Sizing.from_json(data) == block
+
+
+def test_an_index_rebuild_keeps_the_new_index_on_disk_and_is_a_backfill():
+    # Admission needs both, and reads them from the sizing block only: the extra disk a
+    # task adds until it finishes (before replication) and whether it runs a backfill.
+    block = sizing.size_index_rebuild(table_bytes=11_500_000_000, index_bytes=900_000_000)
+    assert block.disk_bytes == 900_000_000
+    assert block.backfill is True
+
+
+def test_a_block_without_disk_bytes_is_refused():
+    # Admission would otherwise judge free disk on a task that claims to add nothing.
+    with pytest.raises(KeyError):
+        sizing.Sizing.from_json(
+            {"size_class": "small", "work_bytes": 1, "est_seconds": 1, "reason": ""}
+        )
 
 
 def test_controller_reads_only_the_sizing_block():
@@ -86,6 +110,8 @@ def test_controller_reads_only_the_sizing_block():
             "work_bytes": 500 * MB,
             "est_seconds": 10,
             "reason": "r",
+            "disk_bytes": 0,
+            "backfill": False,
         },
     }
     assert sizing.Sizing.from_spec(spec).size_class == "medium"
@@ -94,7 +120,14 @@ def test_controller_reads_only_the_sizing_block():
 def test_a_block_with_an_unknown_class_is_refused():
     with pytest.raises(ValueError):
         sizing.Sizing.from_json(
-            {"size_class": "giant", "work_bytes": 1, "est_seconds": 1, "reason": ""}
+            {
+                "size_class": "giant",
+                "work_bytes": 1,
+                "est_seconds": 1,
+                "reason": "",
+                "disk_bytes": 0,
+                "backfill": False,
+            }
         )
 
 

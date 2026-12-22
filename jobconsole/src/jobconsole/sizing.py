@@ -111,12 +111,20 @@ class RateTable:
 
 @dataclass(frozen=True)
 class Sizing:
-    """The common sizing block in a task's impact JSON."""
+    """The common sizing block in a task's impact JSON.
+
+    disk_bytes: extra bytes the task keeps on disk until it finishes, before
+        replication (an index rebuild holds the new index beside the old one).
+    backfill: the task runs a backfill, which takes a buffer of memory on each node.
+    Admission reads both; neither may be left out of a stored block.
+    """
 
     size_class: str
     work_bytes: int
     est_seconds: int
     reason: str
+    disk_bytes: int = 0
+    backfill: bool = False
 
     def __post_init__(self) -> None:
         check_size_class(self.size_class)
@@ -127,6 +135,8 @@ class Sizing:
             "work_bytes": self.work_bytes,
             "est_seconds": self.est_seconds,
             "reason": self.reason,
+            "disk_bytes": self.disk_bytes,
+            "backfill": self.backfill,
         }
 
     @classmethod
@@ -136,6 +146,8 @@ class Sizing:
             work_bytes=int(data["work_bytes"]),
             est_seconds=int(data["est_seconds"]),
             reason=str(data["reason"]),
+            disk_bytes=int(data["disk_bytes"]),
+            backfill=bool(data["backfill"]),
         )
 
     @classmethod
@@ -169,4 +181,6 @@ def size_index_rebuild(
             f"scans {human_bytes(table_bytes, unit)} table, "
             f"writes {human_bytes(index_bytes, unit)} index"
         ),
+        disk_bytes=index_bytes,
+        backfill=True,
     )

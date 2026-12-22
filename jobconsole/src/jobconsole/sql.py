@@ -230,9 +230,28 @@ RETURNING id"""
 
 SQL_CONTROL_GET_TASK = """
 SELECT id, run_id, kind, name, size_class, resource_keys, spec, priority, state,
-       desired_state, current_step, attempts
+       desired_state, current_step, attempts, crdb_job_ids
   FROM tasks
  WHERE id = %s"""
+
+# Every task of a run, those that started first in the order they started: the
+# controller pauses the most recently started task of a lane first.
+SQL_CONTROL_LIST_RUN_TASKS = """
+SELECT id, run_id, kind, name, size_class, resource_keys, spec, priority, state,
+       desired_state, current_step, attempts, crdb_job_ids
+  FROM tasks
+ WHERE run_id = %s
+ ORDER BY started_at ASC NULLS LAST, priority DESC, id"""
+
+SQL_CONTROL_SET_TASK_STEP = "UPDATE tasks SET current_step = %s, crdb_job_ids = %s WHERE id = %s"
+
+SQL_CONTROL_FAIL_TASK = """
+UPDATE tasks SET state = 'failed', last_error = %s, finished_at = now() WHERE id = %s"""
+
+SQL_CONTROL_GET_RUN = "SELECT state, desired_state FROM runs WHERE id = %s"
+SQL_CONTROL_SET_RUN_STATE = "UPDATE runs SET state = %s WHERE id = %s"
+SQL_CONTROL_SET_RUN_DESIRED_STATE = "UPDATE runs SET desired_state = %s WHERE id = %s"
+SQL_CONTROL_SET_CLUSTER_HEALTH = "UPDATE clusters SET health_level = %s WHERE id = %s"
 
 SQL_CONTROL_SET_TASK_STATE = """
 UPDATE tasks
@@ -249,7 +268,7 @@ SQL_CONTROL_SET_TASK_DESIRED_STATE = "UPDATE tasks SET desired_state = %s WHERE 
 # keys. Highest priority first; the ID breaks ties so the order is stable.
 SQL_CONTROL_LIST_READY_TASKS = """
 SELECT t.id, t.run_id, t.kind, t.name, t.size_class, t.resource_keys, t.spec, t.priority, t.state,
-       t.desired_state, t.current_step, t.attempts
+       t.desired_state, t.current_step, t.attempts, t.crdb_job_ids
   FROM tasks AS t
  WHERE t.run_id = %s
    AND t.state = 'pending'
@@ -335,6 +354,17 @@ SELECT s.node_id,
   FROM crdb_internal.kv_store_status AS s
   JOIN crdb_internal.kv_node_status AS n ON n.node_id = s.node_id
  ORDER BY s.node_id, s.store_id"""
+
+
+# --- Target cluster: what the controller watches --------------------------------------
+
+# Schema changes in flight on every table of the cluster, ours included. A table with
+# one the console did not start is locked until it ends. Needs no privilege beyond
+# the tables' own visibility.
+SQL_TARGET_SCHEMA_CHANGES = """
+SELECT table_id, name, type, target_name, state
+  FROM crdb_internal.schema_changes
+ ORDER BY table_id"""
 
 
 # --- Target cluster: index-rebuild planner --------------------------------------------
