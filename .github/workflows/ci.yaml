@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to 26.04, which has no Python 3.9 build for
+    # setup-python. 3.9 stays on 24.04; newer versions follow ubuntu-latest.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +39,9 @@ jobs:
   # entirely unless it is configured, so read the skip guard below before
   # trusting a green result here.
   integration:
-    runs-on: ubuntu-latest
+    # Pinned because this job runs on Python 3.9, which ubuntu-latest (26.04)
+    # does not offer. See the test job above.
+    runs-on: ubuntu-24.04
     # The same disposable server the local loop uses. Compose interpolates
     # ${VAR} from the process environment in preference to a .env file, so CI
     # needs no --env-file and writes no credential to disk; a job-level env

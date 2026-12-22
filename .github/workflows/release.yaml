@@ -27,7 +27,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Pinned because the release gates on Python 3.9, which ubuntu-latest
+    # (26.04) does not offer.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release and attach its assets
       id-token: write # sign the provenance attestation
