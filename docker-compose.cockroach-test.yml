@@ -1,0 +1,34 @@
+# A disposable single-node CockroachDB for the reproduction integration tests.
+#
+# Insecure and in-memory: it holds only the synthetic rows the test generates,
+# it is reachable only from this machine, and `down -v` leaves nothing behind.
+# There is no credential to keep out of this file, because there is none.
+#
+#   DBPROFILER_TEST_CRDB_PORT=26257 \
+#       docker compose -f docker-compose.cockroach-test.yml up -d --wait
+#
+# See docs/TESTING.md for the variables the suite reads.
+
+name: dbprofiler-cockroach-test
+
+services:
+  cockroach:
+    # Pinned to a patch release, like the PostgreSQL server: a target that moves
+    # under the suite is how a reproduction failure becomes unexplainable.
+    image: cockroachdb/cockroach:v26.2.11
+    command:
+      - start-single-node
+      - --insecure
+      - --store=type=mem,size=2GiB
+      - --listen-addr=0.0.0.0:26257
+      - --http-addr=0.0.0.0:8080
+    ports:
+      # Loopback only, for the same reason as the PostgreSQL server.
+      - "127.0.0.1:${DBPROFILER_TEST_CRDB_PORT:-26257}:26257"
+    healthcheck:
+      # --wait blocks on this, so the suite never races the first connection.
+      test: ["CMD", "/cockroach/cockroach", "sql", "--insecure", "-e", "SELECT 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s

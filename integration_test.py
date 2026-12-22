@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 import uuid
 import zipfile
 from pathlib import Path
@@ -46,6 +47,7 @@ import dbprofiler
 
 REPO = Path(__file__).resolve().parent
 SCRIPT = REPO / "dbprofiler.py"
+COLLECTOR = REPO / "dbprofiler-collect.py"
 
 TEST_URL_ENV_VAR = "DBPROFILER_POSTGRES_TEST_URL"
 
@@ -497,14 +499,14 @@ def drop_fixtures() -> None:
     execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
 
 
-def run_profiler(output: Path) -> subprocess.CompletedProcess:
+def run_profiler(output: Path, script: Path = SCRIPT) -> subprocess.CompletedProcess:
     """Run the shipped script the way a customer does: as a subprocess, with
     the connection string supplied only through the environment."""
     env = dict(os.environ)
     env[dbprofiler.URL_ENV_VAR] = os.environ[TEST_URL_ENV_VAR]
     env.pop(TEST_URL_ENV_VAR, None)
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "postgres",
+        [sys.executable, str(script), "postgres",
          "--output", str(output), "--schema-include", SCHEMA],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -527,9 +529,10 @@ def setUpModule():
         created = True
         seed_fixtures()
         seed_activity()
-        for name in ("first", "again"):
+        # The third run is the customer-facing collector, against the same source.
+        for name, script in (("first", SCRIPT), ("again", SCRIPT), ("collected", COLLECTOR)):
             output = WORKDIR / f"{name}.zip"
-            done = run_profiler(output)
+            done = run_profiler(output, script)
             if done.returncode != 0:
                 raise AssertionError(
                     f"profiler exited {done.returncode}: "
@@ -1021,6 +1024,35 @@ class TestPublishedStatistics(IntegrationCase):
         self.assertIsNone(self.column("orders", "total")["statistics_target"])
 
 
+@unittest.skipUnless(CONFIGURED, WHY_SKIPPED)
+class TestCollectorAgainstPostgres(IntegrationCase):
+    """dbprofiler-collect.py is what a customer runs; it must see what we see."""
+
+    # Activity counters move between runs by design; everything else may not.
+    STABLE = ("schema.sql", "schema_by_table.sql", "observations/pg_stats.csv",
+              "observations/pg_class.csv", "observations/pg_index.csv",
+              "observations/foreign_keys.csv", "observations/pg_sequence.csv",
+              "observations/pg_stats_ext.csv")
+
+    def test_it_publishes_the_same_entries(self):
+        with zipfile.ZipFile(BUNDLES["collected"]) as collected:
+            self.assertEqual(set(collected.namelist()), set(self.archive.namelist()))
+
+    def test_schema_and_statistics_match_the_full_tool(self):
+        with zipfile.ZipFile(BUNDLES["again"]) as full, \
+                zipfile.ZipFile(BUNDLES["collected"]) as collected:
+            for path in self.STABLE:
+                with self.subTest(path=path):
+                    self.assertEqual(self.stable(full.read(path)), self.stable(collected.read(path)))
+
+    @staticmethod
+    def stable(payload: bytes) -> bytes:
+        # pg_dump 16.10 and later write a fresh random \restrict key into every
+        # dump, so two dumps of one schema differ on that line alone.
+        return b"\n".join(line for line in payload.split(b"\n")
+                          if not line.startswith((b"\\restrict ", b"\\unrestrict ")))
+
+
 class TestColumnDeclarations(IntegrationCase):
     def test_an_identity_column_reports_its_kind(self):
         self.assertEqual(self.column("receipts", "id")["identity"], "always")
@@ -1221,6 +1253,248 @@ class TestWhatEscapes(IntegrationCase):
                 for label, run in RUNS.items():
                     with self.subTest(variable=key, run=label):
                         self.assertNotIn(value, run.stderr)
+
+
+# --- reproduction into CockroachDB ---------------------------------------------
+#
+# Everything above reads a PostgreSQL source. This half drives the other end:
+# a synthetic bundle, written here, through `reproduce` into a real CockroachDB
+# -- schema, generate, load, validate, statistics -- and then the workload that
+# generate drafted from the bundle's statements, run with dbworkload.
+#
+# Gated on its own variable, so the PostgreSQL job is unaffected and a laptop
+# can run either half. It needs dbworkload and psql on PATH. The database it
+# loads is created under a unique dbprofiler_it_ name and dropped on the way
+# out, which is what makes the CREATE and DROP below acceptable here.
+
+CRDB_TEST_URL_ENV_VAR = "DBPROFILER_CRDB_TEST_URL"
+CRDB_CONFIGURED = bool(os.getenv(CRDB_TEST_URL_ENV_VAR))
+CRDB_WHY_SKIPPED = f"set {CRDB_TEST_URL_ENV_VAR} to run"
+
+REPRO_SCHEMA = "shop"
+
+
+def repro_column(table, name, ordinal, data_type, **overrides):
+    column = {
+        "schema": REPRO_SCHEMA, "table": table, "name": name, "ordinal": ordinal,
+        "data_type": data_type, "is_nullable": True, "is_supported": True,
+        "null_fraction": 0.0, "avg_width_bytes": 16, "distinct_estimate": -1.0,
+        "most_common_values": [], "most_common_freqs": [], "histogram_bounds": [],
+        "correlation": None, "collation": None, "default_expression": None,
+        "identity": None, "statistics_target": None, "provenance": "",
+    }
+    column.update(overrides)
+    return column
+
+
+def repro_profile() -> dict:
+    """Two tables with uuid keys and no foreign key, so a stub keys.py loads."""
+    def table(name, rows, columns):
+        return {"schema": REPRO_SCHEMA, "name": name, "row_count_estimate": rows,
+                "size_bytes": 8192, "columns": columns, "provenance": ""}
+
+    def primary(name):
+        return {
+            "schema": REPRO_SCHEMA, "table": name, "name": f"{name}_pkey",
+            "is_unique": True, "is_primary": True, "is_valid": True,
+            "is_clustered": False, "is_partial": False, "has_expressions": False,
+            "columns": [{"position": 1, "name": "id", "is_key": True, "descending": False,
+                         "nulls_first": False, "operator_class": None, "collation": None}],
+            "provenance": "",
+        }
+
+    return {
+        "source": {"kind": "postgres", "server_version_num": 160013,
+                   "server_version": "16.13", "database": "example-db",
+                   "collected_schemas": [REPRO_SCHEMA], "collate": "C", "ctype": "C"},
+        "contract_version": dbprofiler.CONTRACT_VERSION,
+        "tables": [
+            table("customer", 2000, [
+                repro_column("customer", "id", 1, "uuid", is_nullable=False),
+                repro_column("customer", "status", 2, "character varying(20)",
+                             most_common_values=["active", "inactive"],
+                             most_common_freqs=[0.7, 0.3], distinct_estimate=2.0),
+            ]),
+            table("orders", 8000, [
+                repro_column("orders", "id", 1, "uuid", is_nullable=False),
+                repro_column("orders", "customer_id", 2, "uuid"),
+                repro_column("orders", "quantity", 3, "integer",
+                             histogram_bounds=["1", "5", "9"]),
+            ]),
+        ],
+        "relationships": [],
+        "indexes": [primary("customer"), primary("orders")],
+        "sequences": [],
+        "warnings": [],
+    }
+
+
+REPRO_STATEMENTS = (
+    ("SELECT id, status FROM shop.customer WHERE id = $1", 500),
+    ("SELECT id FROM shop.orders WHERE quantity > $1 LIMIT $2", 300),
+    ("INSERT INTO shop.orders (id, customer_id, quantity) VALUES ($1, $2, $3)", 100),
+    ("UPDATE shop.customer SET status = $1 WHERE id = $2", 50),
+    ("SELECT count(*) FROM shop.orders", 20),
+)
+
+
+def write_repro_bundle(directory: Path, statements=REPRO_STATEMENTS) -> Path:
+    """A checksum-correct bundle directory, with pg_stat_statements if given."""
+    (directory / "observations").mkdir(parents=True)
+    payloads = {"profile.json": json.dumps(repro_profile(), indent=2).encode(),
+                "schema.sql": b"-- synthetic\n"}
+    if statements:
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["queryid", "query_text", "calls", "rows", "total_exec_time",
+                         "mean_exec_time", "stddev_exec_time", "shared_blks_hit",
+                         "shared_blks_read", "shared_blks_dirtied", "shared_blks_written",
+                         "temp_blks_read", "temp_blks_written"])
+        for number, (text, calls) in enumerate(statements, 1):
+            writer.writerow([number, text, calls, calls, 1.0, 0.1, 0.0, 0, 0, 0, 0, 0, 0])
+        payloads["observations/pg_stat_statements.csv"] = out.getvalue().encode()
+    for name, data in payloads.items():
+        (directory / name).write_bytes(data)
+    (directory / "manifest.json").write_text(json.dumps({
+        "tool": "dbprofiler", "tool_version": dbprofiler.VERSION,
+        "contract_version": dbprofiler.CONTRACT_VERSION,
+        "created_at": "2026-01-01T00:00:00Z", "source": repro_profile()["source"],
+        "schema_fingerprint": "f" * 64, "warnings": [],
+        "payloads": [{"path": name, "sha256": hashlib.sha256(data).hexdigest(),
+                      "row_count": 1} for name, data in payloads.items()],
+    }, indent=2))
+    return directory
+
+
+def crdb_url(database: str) -> str:
+    """The configured URL with its database swapped. Never printed."""
+    parts = urllib.parse.urlsplit(os.environ[CRDB_TEST_URL_ENV_VAR])
+    return urllib.parse.urlunsplit(parts._replace(path="/" + database))
+
+
+def crdb_env(database: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DBPROFILER_")}
+    env.update(dbprofiler.parse_connection_url(crdb_url(database)))
+    return env
+
+
+def crdb_execute(sql: str, database: str = "defaultdb") -> str:
+    done = subprocess.run(
+        [PSQL, "-X", "-w", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql],
+        env=crdb_env(database), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120,
+    )
+    if done.returncode != 0:
+        raise AssertionError(dbprofiler.redact_error(done.stderr, crdb_env(database)))
+    return done.stdout.strip()
+
+
+def run_reproduce(database: str, *arguments: str) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DBPROFILER_")}
+    env[dbprofiler.TARGET_URL_ENV_VAR] = crdb_url(database)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "reproduce", *arguments],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900,
+    )
+
+
+@unittest.skipUnless(CRDB_CONFIGURED, CRDB_WHY_SKIPPED)
+class TestReproduceIntoCockroachDB(unittest.TestCase):
+    """A bundle, through reproduce, into a loaded database with a workload run."""
+
+    @classmethod
+    def setUpClass(cls):
+        for tool in ("dbworkload", PSQL):
+            if shutil.which(tool) is None:
+                raise AssertionError(f"{tool} is not on PATH; the reproduction needs it")
+        cls.database = f"dbprofiler_it_{uuid.uuid4().hex[:12]}"
+        if not cls.database.startswith("dbprofiler_it_"):
+            raise AssertionError("refusing to use a database that is not a fixture")
+        cls.workdir = Path(tempfile.mkdtemp(prefix="dbprofiler-repro-"))
+        crdb_execute(f"CREATE DATABASE {cls.database}")
+        try:
+            bundle = write_repro_bundle(cls.workdir / "bundle")
+            cls.kit = cls.workdir / "bundle-kit"
+            cls.full = run_reproduce(
+                cls.database, "--bundle", str(bundle), "--workdir", str(cls.workdir),
+                "--run", "--duration", "8", "--concurrency", "2",
+            )
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            if cls.database.startswith("dbprofiler_it_"):
+                crdb_execute(f"DROP DATABASE IF EXISTS {cls.database} CASCADE")
+        finally:
+            shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def explain(self, done):
+        return dbprofiler.redact_error(done.stderr, crdb_env(self.database))
+
+    def test_the_whole_path_succeeds(self):
+        self.assertEqual(self.full.returncode, 0, self.explain(self.full))
+
+    def test_every_table_was_loaded(self):
+        for table in ("customer", "orders"):
+            with self.subTest(table=table):
+                # Emptiness, not a count: nothing here needs a row count.
+                self.assertEqual(
+                    crdb_execute(f"SELECT 1 FROM {REPRO_SCHEMA}.{table} LIMIT 1",
+                                 self.database),
+                    "1",
+                )
+
+    def test_the_workload_was_drafted_from_the_statements(self):
+        text = (self.kit / "workload.py").read_text()
+        self.assertIn("WORKLOAD_IS_STUB = False", text)
+        self.assertIn("select_customer", text)
+        # The source's own aggregate is transcribed into SHAPES; nothing else in
+        # workload.py may carry a COUNT, which audit_kit_file enforces.
+        self.assertEqual(dbprofiler.audit_kit_file("workload.py", text), [])
+
+    def test_the_drafted_workload_completed_transactions(self):
+        self.assertIn("transactions completed", self.full.stderr)
+        self.assertNotIn(" 0 transactions completed", self.full.stderr)
+
+    def test_every_drafted_shape_ran(self):
+        # dbworkload reports a row per transaction function that completed at
+        # least once, so a shape whose binding fails on CockroachDB is missing.
+        for shape in ("select_customer", "select_orders", "insert_orders",
+                      "update_customer"):
+            with self.subTest(shape=shape):
+                self.assertRegex(self.full.stderr, rf"\u2502\s*\d+\s*\u2502\s*{shape}\s*\u2502")
+
+    def test_the_kit_driver_runs_the_same_workload(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DBPROFILER_")}
+        env["DSN"] = crdb_url(self.database)
+        done = subprocess.run(
+            [shutil.which("bash") or "/bin/bash", str(self.kit / "reproduce.sh"),
+             "--start-at", "run",
+             "--duration", "5", "-c", "2"],
+            # reproduce.sh saves dbworkload's stats into the working directory;
+            # keep them in the disposable one, not in the repository.
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+            cwd=self.workdir,
+        )
+        self.assertEqual(done.returncode, 0, dbprofiler.redact_error(done.stderr, env))
+        self.assertIn("transactions completed", done.stdout)
+
+    def test_a_stub_workload_is_refused(self):
+        bundle = write_repro_bundle(self.workdir / "no-statements", statements=())
+        kit = self.workdir / "stub-kit"
+        generated = subprocess.run(
+            [sys.executable, str(SCRIPT), "generate", "--bundle", str(bundle),
+             "--output", str(kit)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        done = run_reproduce(self.database, "--kit", str(kit), "--steps", "run",
+                             "--duration", "3")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("WORKLOAD_IS_STUB", done.stderr)
 
 
 if __name__ == "__main__":

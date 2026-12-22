@@ -1,5 +1,9 @@
-# Publishes a tagged dbprofiler.py, unmodified, with a checksum and a signed
-# provenance attestation.
+# Publishes a tagged dbprofiler.py and dbprofiler-collect.py, unmodified, each
+# with a checksum and a signed provenance attestation.
+#
+# dbprofiler-collect.py is the read-only subset a customer runs against their
+# source. It is generated from dbprofiler.py and committed, so it too is a file
+# in the tag; the job rebuilds it and refuses to publish if the two differ.
 #
 # The whole value of a single-file tool is that a security reviewer can read
 # what they are about to run. That only holds if the download is byte-identical
@@ -46,6 +50,15 @@ jobs:
       - name: Safety audit
         run: python dbprofiler.py --check-safety
 
+      - name: Collector must be the current build of the script
+        run: |
+          set -euo pipefail
+          python dbprofiler.py --build-collector "${RUNNER_TEMP}/collector.py"
+          cmp "${RUNNER_TEMP}/collector.py" dbprofiler-collect.py
+
+      - name: Collector safety audit
+        run: python dbprofiler-collect.py --check-safety
+
       - name: Unit tests
         run: python -m unittest
 
@@ -62,15 +75,21 @@ jobs:
       # Written with a bare filename so `sha256sum -c` works from whatever
       # directory the customer downloaded into.
       - name: Checksum
-        run: sha256sum dbprofiler.py > dbprofiler.py.sha256
+        run: |
+          sha256sum dbprofiler.py > dbprofiler.py.sha256
+          sha256sum dbprofiler-collect.py > dbprofiler-collect.py.sha256
 
       - name: Verify the checksum the way a customer will
-        run: sha256sum -c dbprofiler.py.sha256
+        run: |
+          sha256sum -c dbprofiler.py.sha256
+          sha256sum -c dbprofiler-collect.py.sha256
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dbprofiler.py
+          subject-path: |
+            dbprofiler.py
+            dbprofiler-collect.py
 
       # --verify-tag refuses to invent a tag that is not already pushed, so a
       # typo cannot create a release pointing at the wrong commit.
@@ -83,4 +102,5 @@ jobs:
             --title "${GITHUB_REF_NAME}" \
             --verify-tag \
             --generate-notes \
-            dbprofiler.py dbprofiler.py.sha256
+            dbprofiler.py dbprofiler.py.sha256 \
+            dbprofiler-collect.py dbprofiler-collect.py.sha256

@@ -30,6 +30,9 @@ jobs:
       - name: Safety audit
         run: python dbprofiler.py --check-safety
 
+      - name: Collector safety audit
+        run: python dbprofiler-collect.py --check-safety
+
       - name: Version
         run: python dbprofiler.py --version
 
@@ -108,6 +111,43 @@ jobs:
       - name: Stop PostgreSQL
         if: always()
         run: docker compose -f docker-compose.postgres-test.yml down -v
+
+  # The half of the tool that writes to a database: reproduce drives a kit
+  # into a real CockroachDB -- schema, load, validate, statistics -- and then
+  # runs the drafted workload against what it loaded. Like the integration job,
+  # its suite skips itself unless configured, so the same guard applies.
+  reproduce:
+    runs-on: ubuntu-latest
+    # Insecure, in-memory and on loopback; the URL names no password because
+    # the server has none.
+    env:
+      DBPROFILER_TEST_CRDB_PORT: "26257"
+      DBPROFILER_CRDB_TEST_URL: postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      # dbworkload's own interpreter is the one the kit's workload.py runs on.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pinned: the run step parses dbworkload's report, and an unpinned
+      # install is how that parser would break with no change in this repo.
+      - name: Install dbworkload
+        run: pip install "dbworkload[postgres]==0.10.0"
+
+      - name: Start CockroachDB
+        run: docker compose -f docker-compose.cockroach-test.yml up -d --wait
+
+      - name: Refuse to pass a suite that would skip every test
+        run: python -c "import integration_test as t; raise SystemExit(0 if t.CRDB_CONFIGURED else 1)"
+
+      - name: Reproduction tests
+        run: python -m unittest integration_test.TestReproduceIntoCockroachDB -v
+
+      - name: Stop CockroachDB
+        if: always()
+        run: docker compose -f docker-compose.cockroach-test.yml down -v
 
   lint:
     runs-on: ubuntu-latest
