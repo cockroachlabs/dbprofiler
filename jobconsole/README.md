@@ -15,6 +15,24 @@ The Job Console is separate from `dbprofiler.py`. It has its own dependencies, t
 releases (`jobconsole-v*` tags), and it changes the target cluster on purpose, which
 `dbprofiler.py` never does.
 
+## Command line
+
+The control database's connection string is read from `JOBCONSOLE_CONTROL_URL`, never
+from the command line. A cluster is registered by a reference to where its connection
+string is kept (`env:JOBCONSOLE_<NAME>` or `file:/absolute/path`), never the string itself.
+
+```sh
+jobconsole init
+jobconsole user add ada --role admin            # asks for the password
+jobconsole cluster add prod --secret env:JOBCONSOLE_PROD_URL
+jobconsole preflight prod --database app        # prints the GRANTs for anything missing
+jobconsole plan prod --database app --name first-pass
+jobconsole approve <run-id>
+jobconsole run <run-id>
+jobconsole status <run-id>
+jobconsole serve                                # the HTTP API on 127.0.0.1:8080
+```
+
 ## Development
 
 ```sh

@@ -100,6 +100,63 @@ class Task:
 
 
 @dataclass(frozen=True)
+class Cluster:
+    """A registered cluster. conn_secret_ref names where its connection string is kept;
+    the string itself is never stored."""
+
+    id: UUID
+    name: str
+    conn_secret_ref: str
+    profile: dict[str, Any]
+    health_level: str | None
+
+
+@dataclass(frozen=True)
+class RunInfo:
+    id: UUID
+    cluster_id: UUID
+    name: str
+    kind: str
+    policy: dict[str, Any]
+    state: str
+    desired_state: str | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class Gate:
+    """A checkpoint between phases. Tasks behind a closed gate are not ready. A manual
+    gate is opened by an operator; an automatic one will open when its rule passes."""
+
+    id: UUID
+    run_id: UUID
+    name: str
+    kind: str
+    rule: str | None
+    state: str
+    opened_by: str | None
+    opened_at: datetime | None
+
+
+@dataclass(frozen=True)
+class HealthSample:
+    cluster_id: UUID
+    ts: datetime
+    node_id: int
+    metrics: dict[str, Any]
+    level: str
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    ts: datetime
+    actor: str
+    action: str
+    target: str
+    detail: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class Event:
     run_id: UUID
     task_id: UUID | None

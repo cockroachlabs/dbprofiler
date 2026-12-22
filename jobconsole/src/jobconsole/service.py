@@ -1,0 +1,578 @@
+"""The operator actions: what a person can ask the console to do, through the API or
+the CLI. Both are thin layers over this module, so a rule here holds for both.
+
+Every action checks the actor's role (jobconsole.auth), and every change is written to
+the audit log with the actor's name. Actions on a run also append an event to the
+run's log, so the event log shows who asked and why. Actions never start, pause or
+cancel work themselves: they set a desired state, and the controller reconciles toward
+it (see controller/loop.py).
+
+Connection strings are resolved from their secret reference only when a target is
+opened, and never written anywhere. A target that cannot be reached is reported by the
+driver's class name alone: libpq's messages carry the host and the user.
+
+The control database is reached through a Repo: StoreRepo forwards each call to
+control.store on a fresh connection; the unit tests use an in-memory one.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import socket
+from collections import Counter
+from collections.abc import Callable, Collection, Sequence
+from datetime import UTC, datetime
+from typing import Any, Protocol, TypeVar
+from uuid import UUID
+
+import psycopg
+
+from jobconsole import auth, model, preflight, secret_refs
+from jobconsole.control import store
+from jobconsole.controller import loop as lp
+from jobconsole.controller.admission import AdmissionPolicy
+from jobconsole.health.rules import HealthRules, Thresholds
+from jobconsole.processors.index_rebuild import planner
+from jobconsole.processors.index_rebuild.executor import IndexRebuildExecutor
+from jobconsole.processors.index_rebuild.planner import Plan
+
+SESSION_SECONDS = 12 * 3600
+
+T = TypeVar("T")
+
+
+class Denied(PermissionError):
+    """The actor's role does not allow this action."""
+
+
+class NotFound(LookupError):
+    """No such cluster, run, task or gate."""
+
+
+class Conflict(RuntimeError):
+    """The request does not fit the current state, such as approving a run twice."""
+
+
+class TargetUnavailable(RuntimeError):
+    """The target cluster could not be reached or queried. The message is only the
+    driver's class name."""
+
+
+@dataclasses.dataclass(frozen=True)
+class User:
+    name: str
+    role: str
+
+
+# --- the control database -------------------------------------------------------------
+
+
+class Repo(Protocol):
+    def create_user(self, name: str, password_hash: str, role: str) -> None: ...
+    def get_user(self, name: str) -> tuple[str, str, str] | None: ...
+    def list_users(self) -> list[tuple[str, str]]: ...
+    def create_session(self, token_hash: str, user: str, seconds: int) -> None: ...
+    def session_user(self, token_hash: str) -> tuple[str, str] | None: ...
+    def delete_session(self, token_hash: str) -> None: ...
+    def append_audit(
+        self, actor: str, action: str, target: str, detail: dict[str, Any]
+    ) -> None: ...
+    def create_cluster(self, name: str, conn_secret_ref: str) -> UUID: ...
+    def get_cluster(self, cluster_id: UUID) -> model.Cluster: ...
+    def list_clusters(self) -> list[model.Cluster]: ...
+    def set_cluster_profile(self, cluster_id: UUID, profile: dict[str, Any]) -> None: ...
+    def create_run(
+        self, cluster_id: UUID, *, name: str, kind: str, policy: dict[str, Any]
+    ) -> UUID: ...
+    def get_run_info(self, run_id: UUID) -> model.RunInfo: ...
+    def list_runs(self, cluster_id: UUID | None) -> list[model.RunInfo]: ...
+    def approve_run(self, run_id: UUID) -> bool: ...
+    def set_run_desired_state(self, run_id: UUID, state: str) -> None: ...
+    def write_plan(self, run_id: UUID, plan: Plan) -> Sequence[UUID]: ...
+    def list_run_tasks(self, run_id: UUID) -> list[model.Task]: ...
+    def get_task(self, task_id: UUID) -> model.Task: ...
+    def set_task_desired_state(self, task_id: UUID, state: str) -> None: ...
+    def append_event(
+        self,
+        run_id: UUID,
+        task_id: UUID | None,
+        *,
+        actor: str,
+        kind: str,
+        detail: dict[str, Any],
+    ) -> None: ...
+    def list_events(self, run_id: UUID) -> list[model.Event]: ...
+    def list_health_samples(
+        self, cluster_id: UUID, since: datetime | None
+    ) -> list[model.HealthSample]: ...
+    def list_gates(self, run_id: UUID) -> list[model.Gate]: ...
+    def get_gate(self, gate_id: UUID) -> model.Gate: ...
+    def open_gate(self, gate_id: UUID, by: str) -> bool: ...
+
+
+class StoreRepo:
+    """Repo over control.store: one short-lived connection per call."""
+
+    def __init__(self, connect: Callable[[], psycopg.Connection]) -> None:
+        self._connect = connect
+
+    def _do(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        try:
+            with self._connect() as conn:
+                return fn(conn, *args, **kwargs)
+        except psycopg.errors.UniqueViolation:
+            raise Conflict("that name is already taken") from None
+
+    def create_user(self, name: str, password_hash: str, role: str) -> None:
+        self._do(store.create_user, name, password_hash, role)
+
+    def get_user(self, name: str) -> tuple[str, str, str] | None:
+        return self._do(store.get_user, name)
+
+    def list_users(self) -> list[tuple[str, str]]:
+        return self._do(store.list_users)
+
+    def create_session(self, token_hash: str, user: str, seconds: int) -> None:
+        self._do(store.create_session, token_hash, user, seconds)
+
+    def session_user(self, token_hash: str) -> tuple[str, str] | None:
+        return self._do(store.session_user, token_hash)
+
+    def delete_session(self, token_hash: str) -> None:
+        self._do(store.delete_session, token_hash)
+
+    def append_audit(self, actor: str, action: str, target: str, detail: dict[str, Any]) -> None:
+        self._do(store.append_audit, actor, action, target, detail)
+
+    def create_cluster(self, name: str, conn_secret_ref: str) -> UUID:
+        return self._do(store.create_cluster, name=name, conn_secret_ref=conn_secret_ref)
+
+    def get_cluster(self, cluster_id: UUID) -> model.Cluster:
+        return self._do(store.get_cluster, cluster_id)
+
+    def list_clusters(self) -> list[model.Cluster]:
+        return self._do(store.list_clusters)
+
+    def set_cluster_profile(self, cluster_id: UUID, profile: dict[str, Any]) -> None:
+        self._do(store.set_cluster_profile, cluster_id, profile)
+
+    def create_run(self, cluster_id: UUID, *, name: str, kind: str, policy: dict[str, Any]) -> UUID:
+        return self._do(store.create_run, cluster_id, name=name, kind=kind, policy=policy)
+
+    def get_run_info(self, run_id: UUID) -> model.RunInfo:
+        return self._do(store.get_run_info, run_id)
+
+    def list_runs(self, cluster_id: UUID | None) -> list[model.RunInfo]:
+        return self._do(store.list_runs, cluster_id)
+
+    def approve_run(self, run_id: UUID) -> bool:
+        return self._do(store.approve_run, run_id)
+
+    def set_run_desired_state(self, run_id: UUID, state: str) -> None:
+        self._do(store.set_run_desired_state, run_id, state)
+
+    def write_plan(self, run_id: UUID, plan: Plan) -> Sequence[UUID]:
+        return self._do(planner.write_plan, run_id, plan)
+
+    def list_run_tasks(self, run_id: UUID) -> list[model.Task]:
+        return self._do(store.list_run_tasks, run_id)
+
+    def get_task(self, task_id: UUID) -> model.Task:
+        return self._do(store.get_task, task_id)
+
+    def set_task_desired_state(self, task_id: UUID, state: str) -> None:
+        self._do(store.set_task_desired_state, task_id, state)
+
+    def append_event(
+        self,
+        run_id: UUID,
+        task_id: UUID | None,
+        *,
+        actor: str,
+        kind: str,
+        detail: dict[str, Any],
+    ) -> None:
+        self._do(store.append_event, run_id, task_id, actor=actor, kind=kind, detail=detail)
+
+    def list_events(self, run_id: UUID) -> list[model.Event]:
+        return self._do(store.list_events, run_id)
+
+    def list_health_samples(
+        self, cluster_id: UUID, since: datetime | None
+    ) -> list[model.HealthSample]:
+        return self._do(store.list_health_samples, cluster_id, since)
+
+    def list_gates(self, run_id: UUID) -> list[model.Gate]:
+        return self._do(store.list_gates, run_id)
+
+    def get_gate(self, gate_id: UUID) -> model.Gate:
+        return self._do(store.get_gate, gate_id)
+
+    def open_gate(self, gate_id: UUID, by: str) -> bool:
+        return self._do(store.open_gate, gate_id, by)
+
+
+# --- helpers --------------------------------------------------------------------------
+
+
+def connect_target(url: str, database: str | None) -> psycopg.Connection:
+    if database:
+        return psycopg.connect(url, dbname=database, autocommit=True)
+    return psycopg.connect(url, autocommit=True)
+
+
+def _default_plan(conn: psycopg.Connection) -> Plan:
+    return planner.plan(planner.read_catalog(conn))
+
+
+def _default_preflight(
+    conn: psycopg.Connection, scope: Collection[int] | None = None
+) -> preflight.Report:
+    return preflight.run(conn, scope=scope)
+
+
+def jsonable(value: Any) -> Any:
+    """Plain JSON values: dataclasses become dicts, UUIDs and times become strings."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: jsonable(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        return {str(k): jsonable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [jsonable(v) for v in value]
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _task_json(t: model.Task) -> dict[str, Any]:
+    return {
+        "id": str(t.id),
+        "run_id": str(t.run_id),
+        "name": t.name,
+        "kind": t.kind,
+        "size_class": t.size_class,
+        "state": t.state,
+        "desired_state": t.desired_state,
+        "current_step": t.current_step,
+        "attempts": t.attempts,
+        "crdb_job_ids": list(t.crdb_job_ids),
+        "resource_keys": list(t.resource_keys),
+        "priority": t.priority,
+        "spec": jsonable(t.spec),
+    }
+
+
+# --- the console ----------------------------------------------------------------------
+
+
+class Console:
+    def __init__(
+        self,
+        repo: Repo,
+        *,
+        target_connect: Callable[[str, str | None], Any] = connect_target,
+        plan_fn: Callable[[Any], Plan] = _default_plan,
+        preflight_fn: Callable[..., preflight.Report] = _default_preflight,
+        render_fn: Callable[[Plan], str] = planner.render_plan,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.repo = repo
+        self._target_connect = target_connect
+        self._plan = plan_fn
+        self._preflight = preflight_fn
+        self._render = render_fn
+        self._now = now
+        # Verifying against this when the user does not exist keeps a wrong name and a
+        # wrong password equally slow.
+        self._dummy_hash = auth.hash_password(auth.new_token())
+
+    # --- checks ------------------------------------------------------------------------
+
+    @staticmethod
+    def _require(actor: User, action: str) -> None:
+        if not auth.allowed(actor.role, action):
+            raise Denied(f"{actor.name} ({actor.role}) may not {action.replace('_', ' ')}")
+
+    @staticmethod
+    def _found(fn: Callable[..., T], *args: Any) -> T:
+        try:
+            return fn(*args)
+        except KeyError:
+            raise NotFound(f"not found: {args[0]}") from None
+
+    def _audit(self, actor: User, action: str, target: str, detail: dict[str, Any]) -> None:
+        self.repo.append_audit(actor.name, action, target, detail)
+
+    def _on_target(self, cluster: model.Cluster, database: str | None, fn: Callable[[Any], T]) -> T:
+        """Open the cluster's target, run fn on it, close it. Driver errors are reported
+        by class name only, wherever they happen."""
+        url = secret_refs.resolve(cluster.conn_secret_ref)
+        try:
+            conn = self._target_connect(url, database)
+        except psycopg.Error as e:
+            raise TargetUnavailable(
+                f"cannot connect to {cluster.name}: {type(e).__name__}"
+            ) from None
+        try:
+            return fn(conn)
+        except psycopg.Error as e:
+            raise TargetUnavailable(f"query on {cluster.name} failed: {type(e).__name__}") from None
+        finally:
+            conn.close()
+
+    # --- sign-in -----------------------------------------------------------------------
+
+    def login(self, name: str, password: str) -> str | None:
+        """A session token, or None if the name or the password is wrong."""
+        found = self.repo.get_user(name)
+        stored = found[1] if found else self._dummy_hash
+        if not auth.verify_password(password, stored) or found is None:
+            return None
+        token = auth.new_token()
+        self.repo.create_session(auth.token_hash(token), name, SESSION_SECONDS)
+        self.repo.append_audit(name, "sign_in", f"user:{name}", {})
+        return token
+
+    def user_for_token(self, token: str) -> User | None:
+        found = self.repo.session_user(auth.token_hash(token))
+        return None if found is None else User(*found)
+
+    def logout(self, token: str) -> None:
+        self.repo.delete_session(auth.token_hash(token))
+
+    # --- users -------------------------------------------------------------------------
+
+    def create_user(self, actor: User, name: str, password: str, role: str) -> None:
+        self._require(actor, "manage_users")
+        auth.check_role(role)
+        if not name or not name.isprintable():
+            raise ValueError("a user name must be printable and not empty")
+        self.repo.create_user(name, auth.hash_password(password), role)
+        self._audit(actor, "create_user", f"user:{name}", {"role": role})
+
+    def list_users(self, actor: User) -> list[dict[str, str]]:
+        self._require(actor, "manage_users")
+        return [{"name": n, "role": r} for n, r in self.repo.list_users()]
+
+    # --- clusters ----------------------------------------------------------------------
+
+    def add_cluster(self, actor: User, *, name: str, secret_ref: str) -> UUID:
+        self._require(actor, "manage_clusters")
+        secret_refs.check_ref(secret_ref)
+        cluster_id = self.repo.create_cluster(name, secret_ref)
+        self._audit(actor, "add_cluster", f"cluster:{cluster_id}", {"name": name})
+        return cluster_id
+
+    def list_clusters(self, actor: User) -> list[dict[str, Any]]:
+        self._require(actor, "view")
+        return [self._cluster_json(c) for c in self.repo.list_clusters()]
+
+    def cluster(self, actor: User, cluster_id: UUID) -> dict[str, Any]:
+        self._require(actor, "view")
+        return self._cluster_json(self._found(self.repo.get_cluster, cluster_id))
+
+    @staticmethod
+    def _cluster_json(c: model.Cluster) -> dict[str, Any]:
+        # The secret reference stays in the control database.
+        return {
+            "id": str(c.id),
+            "name": c.name,
+            "health_level": c.health_level,
+            "profile": jsonable(c.profile),
+        }
+
+    def cluster_id(self, actor: User, name_or_id: str) -> UUID:
+        """For the CLI: a cluster by name or by ID."""
+        self._require(actor, "view")
+        for c in self.repo.list_clusters():
+            if c.name == name_or_id or str(c.id) == name_or_id:
+                return c.id
+        raise NotFound(f"no cluster named {name_or_id}")
+
+    def preflight(
+        self, actor: User, cluster_id: UUID, database: str | None = None
+    ) -> preflight.Report:
+        """Run preflight as the cluster's console user and store the profile."""
+        self._require(actor, "manage_clusters")
+        cluster = self._found(self.repo.get_cluster, cluster_id)
+        report = self._on_target(cluster, database, self._preflight)
+        profile = report.profile | {"checked_at": self._now().isoformat()}
+        self.repo.set_cluster_profile(cluster_id, profile)
+        self._audit(
+            actor,
+            "preflight",
+            f"cluster:{cluster_id}",
+            {"ok": report.ok, "problems": profile["problems"], "database": profile["database"]},
+        )
+        return preflight.Report(checks=report.checks, profile=profile)
+
+    def health(
+        self, actor: User, cluster_id: UUID, since: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        self._require(actor, "view")
+        self._found(self.repo.get_cluster, cluster_id)
+        return [jsonable(s) for s in self.repo.list_health_samples(cluster_id, since)]
+
+    # --- runs --------------------------------------------------------------------------
+
+    def create_run(
+        self, actor: User, cluster_id: UUID, *, name: str, database: str
+    ) -> tuple[UUID, str]:
+        """Plan an index rebuild of one database (the dry run) and store it as a planned
+        run. Nothing changes on the target until an admin approves the plan."""
+        self._require(actor, "create_run")
+        cluster = self._found(self.repo.get_cluster, cluster_id)
+        plan = self._on_target(cluster, database, self._plan)
+        run_id = self.repo.create_run(
+            cluster_id, name=name, kind=planner.KIND, policy={"database": database}
+        )
+        self.repo.write_plan(run_id, plan)
+        text = self._render(plan)
+        detail = {
+            "text": text,
+            "tasks": len(plan.tasks),
+            "warnings": list(plan.warnings),
+            "notes": list(plan.notes),
+        }
+        self.repo.append_event(run_id, None, actor=actor.name, kind="plan_created", detail=detail)
+        self._audit(actor, "create_run", f"run:{run_id}", {"name": name, "tasks": len(plan.tasks)})
+        return run_id, text
+
+    def plan(self, actor: User, run_id: UUID) -> dict[str, Any]:
+        self._require(actor, "view")
+        events = self._found(self.repo.list_events, run_id)
+        plans = [e for e in events if e.kind == "plan_created"]
+        if not plans:
+            raise NotFound(f"no plan for run {run_id}")
+        return jsonable(plans[-1].detail)
+
+    def approve_run(self, actor: User, run_id: UUID) -> None:
+        """Approve the dry-run plan. Needs a passing preflight of the run's database."""
+        self._require(actor, "approve_plan")
+        run = self._found(self.repo.get_run_info, run_id)
+        profile = self.repo.get_cluster(run.cluster_id).profile
+        database = run.policy.get("database")
+        if not profile:
+            raise Conflict("run preflight for this cluster before approving a plan")
+        if profile.get("ok") is not True:
+            raise Conflict("the last preflight of this cluster found problems; fix and rerun it")
+        if database and profile.get("database") != database:
+            raise Conflict(f"run preflight against database {database} before approving")
+        if not self.repo.approve_run(run_id):
+            raise Conflict(f"only a planned run can be approved; this one is {run.state}")
+        self.repo.append_event(run_id, None, actor=actor.name, kind="plan_approved", detail={})
+        self._audit(actor, "approve_run", f"run:{run_id}", {})
+
+    def set_run_desired(self, actor: User, run_id: UUID, state: str, reason: str = "") -> None:
+        model.check_run_desired_state(state)
+        self._require(actor, "cancel" if state == "cancelled" else "pause")
+        run = self._found(self.repo.get_run_info, run_id)
+        if run.state in ("finished", "cancelled"):
+            raise Conflict(f"the run is {run.state}")
+        self.repo.set_run_desired_state(run_id, state)
+        detail = {"state": state, "reason": reason}
+        self.repo.append_event(run_id, None, actor=actor.name, kind="desired_state", detail=detail)
+        self._audit(actor, "set_run_desired_state", f"run:{run_id}", detail)
+
+    def set_task_desired(self, actor: User, task_id: UUID, state: str, reason: str = "") -> None:
+        model.check_desired_state(state)
+        self._require(actor, "cancel" if state == "cancelled" else "pause")
+        task = self._found(self.repo.get_task, task_id)
+        if task.state in model.FINISHED_STATES:
+            raise Conflict(f"the task is {task.state}")
+        self.repo.set_task_desired_state(task_id, state)
+        detail = {"state": state, "reason": reason}
+        self.repo.append_event(
+            task.run_id, task_id, actor=actor.name, kind="desired_state", detail=detail
+        )
+        self._audit(actor, "set_task_desired_state", f"task:{task_id}", detail)
+
+    def runs(self, actor: User, cluster_id: UUID | None = None) -> list[dict[str, Any]]:
+        self._require(actor, "view")
+        return [jsonable(r) for r in self.repo.list_runs(cluster_id)]
+
+    def run(self, actor: User, run_id: UUID) -> dict[str, Any]:
+        self._require(actor, "view")
+        run = self._found(self.repo.get_run_info, run_id)
+        tasks = self.repo.list_run_tasks(run_id)
+        cluster = self.repo.get_cluster(run.cluster_id)
+        return jsonable(run) | {
+            "task_counts": dict(Counter(t.state for t in tasks)),
+            "health_level": cluster.health_level,
+            "cluster_name": cluster.name,
+        }
+
+    def tasks(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:
+        self._require(actor, "view")
+        self._found(self.repo.get_run_info, run_id)
+        return [_task_json(t) for t in self.repo.list_run_tasks(run_id)]
+
+    def events(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:
+        self._require(actor, "view")
+        self._found(self.repo.get_run_info, run_id)
+        return [jsonable(e) for e in self.repo.list_events(run_id)]
+
+    # --- gates -------------------------------------------------------------------------
+
+    def gates(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:
+        self._require(actor, "view")
+        self._found(self.repo.get_run_info, run_id)
+        return [jsonable(g) for g in self.repo.list_gates(run_id)]
+
+    def approve_gate(self, actor: User, gate_id: UUID) -> None:
+        self._require(actor, "approve_gate")
+        gate = self._found(self.repo.get_gate, gate_id)
+        if gate.kind != "manual":
+            raise Conflict("an automatic gate opens when its rule passes")
+        if not self.repo.open_gate(gate_id, actor.name):
+            raise Conflict("the gate is already open")
+        detail = {"gate": str(gate_id), "name": gate.name}
+        self.repo.append_event(
+            gate.run_id, None, actor=actor.name, kind="gate_opened", detail=detail
+        )
+        self._audit(actor, "approve_gate", f"gate:{gate_id}", detail)
+
+
+# --- the controller for one run -------------------------------------------------------
+
+
+def build_controller(
+    control_connect: Callable[[], psycopg.Connection],
+    run_id: UUID,
+    *,
+    target_connect: Callable[[str, str | None], psycopg.Connection] = connect_target,
+    health: lp.Health | None = None,
+    admission_base: AdmissionPolicy | None = None,
+    loop_policy: lp.LoopPolicy | None = None,
+    executor_disk_floor: float = AdmissionPolicy.disk_free_floor,
+    **controller_kwargs: Any,
+) -> lp.Controller:
+    """The controller loop for one approved run, wired to the real control database and
+    target.
+    controller_kwargs go to the Controller as they are (submit, alert, lanes)."""
+    with control_connect() as conn:
+        run = store.get_run_info(conn, run_id)
+        cluster = store.get_cluster(conn, run.cluster_id)
+    url = secret_refs.resolve(cluster.conn_secret_ref)
+    database = run.policy.get("database")
+
+    def target() -> psycopg.Connection:
+        return target_connect(url, database)
+
+    return lp.Controller(
+        control=lp.StoreControl(
+            control_connect,
+            run_id=run_id,
+            cluster_id=cluster.id,
+            holder=f"{socket.gethostname()}-{os.getpid()}",
+        ),
+        target=lp.SqlTarget(target),
+        executors={planner.KIND: IndexRebuildExecutor(target, disk_free_floor=executor_disk_floor)},
+        health=health or lp.RulesHealth(HealthRules(Thresholds())),
+        admission_policy=admission_base or AdmissionPolicy(),
+        policy=loop_policy,
+        **controller_kwargs,
+    )

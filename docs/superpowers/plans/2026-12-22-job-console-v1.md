@@ -199,22 +199,24 @@ jobconsole/
 **Files:** `preflight.py`, `tests/unit/test_preflight.py`,
 `tests/integration/test_privileges.py`.
 
-- [ ] Checks: version in the support matrix, session defaults, metrics readable, free disk,
+- [x] Checks: version in the support matrix, session defaults, metrics readable, free disk,
       backup schedules readable, and each privilege in the spec's table.
-- [ ] Output lists every missing item with the exact `GRANT` that fixes it.
-- [ ] Integration test: a user with only the documented privileges passes and can run a full
+- [x] Output lists every missing item with the exact `GRANT` that fixes it.
+- [x] Integration test: a user with only the documented privileges passes and can run a full
       rebuild; removing any one privilege makes preflight name it.
-- [ ] Stores the cluster profile (nodes, memory, disk, buffer setting, backups).
+- [x] Stores the cluster profile (nodes, memory, disk, buffer setting, backups).
 
 ## Task 11: API and CLI
 
-**Files:** `api/app.py`, `cli.py`, `tests/unit/test_api.py`.
+**Files:** `api/app.py`, `cli.py`, `tests/unit/test_api.py`; also `service.py` (the
+operator actions both share), `auth.py`, `secret_refs.py`, and control schema version 2
+(users, sessions, audit, gates).
 
-- [ ] Routes: clusters, runs (create from dry-run, approve), tasks, desired-state changes,
+- [x] Routes: clusters, runs (create from dry-run, approve), tasks, desired-state changes,
       events, health samples, gates.
-- [ ] Local users with viewer, operator and admin roles; every action logged with the user.
-- [ ] CLI commands are thin wrappers over the same store functions.
-- [ ] Credentials never appear in responses, logs or events (planted-value test).
+- [x] Local users with viewer, operator and admin roles; every action logged with the user.
+- [x] CLI commands are thin wrappers over the same store functions.
+- [x] Credentials never appear in responses, logs or events (planted-value test).
 
 ## Task 12: UI
 

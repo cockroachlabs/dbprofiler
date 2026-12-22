@@ -37,6 +37,32 @@ def display_ident(name: str) -> str:
     return name if _PLAIN_IDENT.match(name) else quote_ident(name)
 
 
+# Words CockroachDB v25.4 reserves (pg_get_keywords() categories R and T): a name that is
+# one of them must be quoted even when it is otherwise plain.
+_RESERVED = frozenset(
+    (
+        "all analyse analyze and any array as asc asymmetric authorization both case "
+        "cast check collate collation column concurrently constraint create cross "
+        "current_catalog current_date current_role current_schema current_time "
+        "current_timestamp current_user default deferrable desc distinct do else end "
+        "except false family fetch for foreign from full grant group having ilike in "
+        "initially inner intersect into is isnull join lateral leading left like limit "
+        "localtime localtimestamp natural none not notnull null offset on only or order "
+        "outer overlaps placing primary references returning right select session_user "
+        "similar some symmetric table then to trailing true union unique user using "
+        "variadic when where window with "
+    ).split()
+)
+
+
+def sql_ident(name: str) -> str:
+    """A name as it may be pasted into a statement: bare when plain and not reserved,
+    quoted otherwise. For statements a person runs; the console's own use quote_ident()."""
+    if _PLAIN_IDENT.match(name) and name not in _RESERVED:
+        return name
+    return quote_ident(name)
+
+
 # --- Index definitions ----------------------------------------------------------------
 # An index rebuild copies an index from the definition CockroachDB itself prints in
 # crdb_internal.table_indexes.create_statement. The definition is parsed, checked
@@ -210,6 +236,53 @@ CREATE TABLE IF NOT EXISTS suggestions (
     CHECK (status IN ('proposed', 'accepted', 'rejected'))
 )"""
 
+# Schema version 2: local users, their sign-in sessions, the audit log of operator
+# actions, and gates. Tasks gain gate_id; a task behind a closed gate is not ready.
+
+SQL_CONTROL_DDL_USERS = """
+CREATE TABLE IF NOT EXISTS users (
+  name STRING PRIMARY KEY,
+  password_hash STRING NOT NULL,
+  role STRING NOT NULL CHECK (role IN ('viewer', 'operator', 'admin')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)"""
+
+# A session is stored as the SHA-256 of its token, never the token.
+SQL_CONTROL_DDL_SESSIONS = """
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash STRING PRIMARY KEY,
+  user_name STRING NOT NULL REFERENCES users (name) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL
+)"""
+
+SQL_CONTROL_DDL_AUDIT = """
+CREATE TABLE IF NOT EXISTS audit (
+  id INT PRIMARY KEY DEFAULT unique_rowid(),
+  ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+  actor STRING NOT NULL,
+  action STRING NOT NULL,
+  target STRING NOT NULL,
+  detail JSONB NOT NULL DEFAULT '{}',
+  INDEX audit_by_ts (ts, id)
+)"""
+
+SQL_CONTROL_DDL_GATES = """
+CREATE TABLE IF NOT EXISTS gates (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  run_id UUID NOT NULL REFERENCES runs (id),
+  name STRING NOT NULL,
+  kind STRING NOT NULL DEFAULT 'manual' CHECK (kind IN ('manual', 'automatic')),
+  rule STRING,
+  state STRING NOT NULL DEFAULT 'closed' CHECK (state IN ('closed', 'open')),
+  opened_by STRING,
+  opened_at TIMESTAMPTZ,
+  UNIQUE (run_id, name)
+)"""
+
+SQL_CONTROL_DDL_TASK_GATE = (
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS gate_id UUID REFERENCES gates (id)"
+)
+
 SQL_CONTROL_GET_SCHEMA_VERSION = "SELECT version FROM schema_version"
 SQL_CONTROL_SET_SCHEMA_VERSION = "UPSERT INTO schema_version (singleton, version) VALUES (true, %s)"
 
@@ -219,6 +292,11 @@ SQL_CONTROL_SET_SCHEMA_VERSION = "UPSERT INTO schema_version (singleton, version
 SQL_CONTROL_INSERT_CLUSTER = (
     "INSERT INTO clusters (name, conn_secret_ref) VALUES (%s, %s) RETURNING id"
 )
+SQL_CONTROL_GET_CLUSTER = """
+SELECT id, name, conn_secret_ref, profile, health_level FROM clusters WHERE id = %s"""
+SQL_CONTROL_LIST_CLUSTERS = """
+SELECT id, name, conn_secret_ref, profile, health_level FROM clusters ORDER BY name"""
+SQL_CONTROL_SET_CLUSTER_PROFILE = "UPDATE clusters SET profile = %s WHERE id = %s"
 SQL_CONTROL_INSERT_RUN = (
     "INSERT INTO runs (cluster_id, name, kind, policy) VALUES (%s, %s, %s, %s) RETURNING id"
 )
@@ -263,7 +341,8 @@ UPDATE tasks
 
 SQL_CONTROL_SET_TASK_DESIRED_STATE = "UPDATE tasks SET desired_state = %s WHERE id = %s"
 
-# A task is ready when it is pending, every task it depends on has succeeded, and no
+# A task is ready when it is pending, its gate (if any) is open, every task it depends
+# on has succeeded, and no
 # task in the same run that holds a resource key (running or paused) shares one of its
 # keys. Highest priority first; the ID breaks ties so the order is stable.
 SQL_CONTROL_LIST_READY_TASKS = """
@@ -272,6 +351,8 @@ SELECT t.id, t.run_id, t.kind, t.name, t.size_class, t.resource_keys, t.spec, t.
   FROM tasks AS t
  WHERE t.run_id = %s
    AND t.state = 'pending'
+   AND (t.gate_id IS NULL
+        OR EXISTS (SELECT 1 FROM gates AS g WHERE g.id = t.gate_id AND g.state = 'open'))
    AND NOT EXISTS (
          SELECT 1
            FROM task_edges AS e
@@ -294,6 +375,67 @@ SELECT e.task_id, e.depends_on
 
 SQL_CONTROL_INSERT_EDGE = "INSERT INTO task_edges (task_id, depends_on) VALUES (%s, %s)"
 SQL_CONTROL_TASKS_IN_RUN = "SELECT id FROM tasks WHERE run_id = %s AND id = ANY(%s)"
+
+
+# --- Control database: runs, users, sessions, audit, gates, health samples -----------
+
+SQL_CONTROL_GET_RUN_INFO = """
+SELECT id, cluster_id, name, kind, policy, state, desired_state, created_at
+  FROM runs
+ WHERE id = %s"""
+SQL_CONTROL_LIST_RUNS = """
+SELECT id, cluster_id, name, kind, policy, state, desired_state, created_at
+  FROM runs
+ WHERE %s::UUID IS NULL OR cluster_id = %s::UUID
+ ORDER BY created_at DESC, id"""
+# The dry-run approval: only a planned run can be approved, and only once.
+SQL_CONTROL_APPROVE_RUN = (
+    "UPDATE runs SET state = 'running' WHERE id = %s AND state = 'planned' RETURNING id"
+)
+
+SQL_CONTROL_INSERT_USER = "INSERT INTO users (name, password_hash, role) VALUES (%s, %s, %s)"
+SQL_CONTROL_GET_USER = "SELECT name, password_hash, role FROM users WHERE name = %s"
+SQL_CONTROL_LIST_USERS = "SELECT name, role FROM users ORDER BY name"
+
+SQL_CONTROL_INSERT_SESSION = """
+INSERT INTO sessions (token_hash, user_name, expires_at)
+VALUES (%s, %s, now() + %s * INTERVAL '1 second')"""
+SQL_CONTROL_SESSION_USER = """
+SELECT u.name, u.role
+  FROM sessions AS s
+  JOIN users AS u ON u.name = s.user_name
+ WHERE s.token_hash = %s AND s.expires_at > now()"""
+SQL_CONTROL_DELETE_SESSION = "DELETE FROM sessions WHERE token_hash = %s"
+
+SQL_CONTROL_INSERT_AUDIT = (
+    "INSERT INTO audit (actor, action, target, detail) VALUES (%s, %s, %s, %s)"
+)
+SQL_CONTROL_LIST_AUDIT = """
+SELECT ts, actor, action, target, detail FROM audit ORDER BY ts DESC, id DESC LIMIT %s"""
+
+SQL_CONTROL_INSERT_GATE = """
+INSERT INTO gates (run_id, name, kind, rule) VALUES (%s, %s, %s, %s) RETURNING id"""
+SQL_CONTROL_SET_TASK_GATE = "UPDATE tasks SET gate_id = %s WHERE run_id = %s AND id = ANY(%s)"
+SQL_CONTROL_GET_GATE = """
+SELECT id, run_id, name, kind, rule, state, opened_by, opened_at FROM gates WHERE id = %s"""
+SQL_CONTROL_LIST_GATES = """
+SELECT id, run_id, name, kind, rule, state, opened_by, opened_at
+  FROM gates
+ WHERE run_id = %s
+ ORDER BY name"""
+SQL_CONTROL_OPEN_GATE = """
+UPDATE gates SET state = 'open', opened_by = %s, opened_at = now()
+ WHERE id = %s AND state = 'closed'
+RETURNING id"""
+
+SQL_CONTROL_INSERT_HEALTH_SAMPLE = """
+UPSERT INTO health_samples (cluster_id, ts, node_id, metrics, level) VALUES (%s, %s, %s, %s, %s)"""
+SQL_CONTROL_LIST_HEALTH_SAMPLES = """
+SELECT cluster_id, ts, node_id, metrics, level
+  FROM health_samples
+ WHERE cluster_id = %s AND (%s::TIMESTAMPTZ IS NULL OR ts >= %s::TIMESTAMPTZ)
+ ORDER BY ts, node_id
+ LIMIT %s"""
 
 
 # --- Control database: events and the controller lease --------------------------------
@@ -497,6 +639,110 @@ SQL_SWAP_SESSION_SETUP = "SET autocommit_before_ddl = false"
 SQL_BEGIN_SERIALIZABLE = "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
 SQL_COMMIT = "COMMIT"
 SQL_ROLLBACK = "ROLLBACK"
+
+# --- Target cluster: preflight --------------------------------------------------------
+# Read-only checks run as the console's own SQL user before a cluster is used. Each one
+# is run on its own, so one the user may not run is reported and the rest still are.
+
+SQL_PREFLIGHT_IDENTITY = (
+    "SELECT current_user, current_database(), version(), pg_has_role('admin', 'MEMBER')"
+)
+
+# Session defaults as the console's user gets them, before the console changes any.
+SQL_PREFLIGHT_SESSION = """
+SELECT current_setting('autocommit_before_ddl'),
+       current_setting('default_transaction_read_only'),
+       current_setting('statement_timeout')"""
+
+# has_system_privilege() counts privileges held through roles, and admin's.
+SQL_PREFLIGHT_SYSTEM_PRIVILEGES = (
+    "SELECT p, has_system_privilege(p) FROM unnest(%s::STRING[]) AS p ORDER BY p"
+)
+
+# CREATE and SELECT on every table of the current database, held directly, through a
+# role, or by public. has_table_privilege() does not know CockroachDB's CREATE on a
+# table, so the grants are read from information_schema instead.
+SQL_PREFLIGHT_TABLE_PRIVILEGES = """
+SELECT t.table_id,
+       t.schema_name,
+       t.name,
+       COALESCE(bool_or(p.privilege_type IN ('CREATE', 'ALL')), false) AS can_create,
+       COALESCE(bool_or(p.privilege_type IN ('SELECT', 'ALL')), false) AS can_select
+  FROM crdb_internal.tables AS t
+  LEFT JOIN information_schema.table_privileges AS p
+    ON p.table_catalog = t.database_name
+   AND p.table_schema = t.schema_name
+   AND p.table_name = t.name
+   AND (p.grantee = current_user
+        OR p.grantee = 'public'
+        OR (p.grantee <> 'public' AND pg_has_role(p.grantee, 'MEMBER')))
+ WHERE t.database_name = current_database()
+   AND t.state = 'PUBLIC'
+   AND t.drop_time IS NULL
+ GROUP BY t.table_id, t.schema_name, t.name
+ ORDER BY t.table_id"""
+
+SQL_PREFLIGHT_BACKFILL_BUFFER = "SHOW CLUSTER SETTING schemachanger.backfiller.max_buffer_size"
+
+# Backup schedules, for blackout windows. The command column is never read: it holds
+# the backup's storage location, which can carry a cloud credential. Needs the
+# VIEWSYSTEMTABLE system privilege.
+SQL_PREFLIGHT_BACKUP_SCHEDULES = """
+SELECT id::STRING, label, schedule_status, next_run, recurrence, backup_type
+  FROM [SHOW SCHEDULES FOR BACKUP]
+ ORDER BY id"""
+
+# What preflight prints for an operator to run as an admin. The console never issues
+# these; it has no privilege to. Filled in only by the builders below.
+SQL_GRANT_SYSTEM_PRIVILEGE = "GRANT SYSTEM {privilege} TO {user};"
+SQL_GRANT_TABLE_PRIVILEGES = "GRANT {privileges} ON TABLE {table} TO {user};"
+SQL_GRANT_SCHEMA_TABLE_PRIVILEGES = "GRANT {privileges} ON ALL TABLES IN SCHEMA {schema} TO {user};"
+SQL_ALTER_ROLE_READ_WRITE = "ALTER ROLE {user} SET default_transaction_read_only = false;"
+
+GRANTABLE_SYSTEM_PRIVILEGES = (
+    "VIEWACTIVITY",
+    "VIEWCLUSTERMETADATA",
+    "VIEWCLUSTERSETTING",
+    "VIEWJOB",
+    "VIEWSYSTEMTABLE",
+)
+GRANTABLE_TABLE_PRIVILEGES = ("CREATE", "SELECT")
+
+
+def _table_privileges(privileges: list[str]) -> str:
+    unknown = set(privileges) - set(GRANTABLE_TABLE_PRIVILEGES)
+    if unknown or not privileges:
+        raise ValueError(f"not a table privilege preflight grants: {sorted(unknown)}")
+    return ", ".join(p for p in GRANTABLE_TABLE_PRIVILEGES if p in privileges)
+
+
+def grant_system_privilege(privilege: str, user: str) -> str:
+    if privilege not in GRANTABLE_SYSTEM_PRIVILEGES:
+        raise ValueError(f"not a system privilege preflight grants: {privilege!r}")
+    return SQL_GRANT_SYSTEM_PRIVILEGE.format(privilege=privilege, user=sql_ident(user))
+
+
+def grant_table_privileges(privileges: list[str], table: TableName, user: str) -> str:
+    return SQL_GRANT_TABLE_PRIVILEGES.format(
+        privileges=_table_privileges(privileges),
+        table=".".join(sql_ident(p) for p in table),
+        user=sql_ident(user),
+    )
+
+
+def grant_schema_table_privileges(
+    privileges: list[str], database: str, schema: str, user: str
+) -> str:
+    return SQL_GRANT_SCHEMA_TABLE_PRIVILEGES.format(
+        privileges=_table_privileges(privileges),
+        schema=f"{sql_ident(database)}.{sql_ident(schema)}",
+        user=sql_ident(user),
+    )
+
+
+def alter_role_read_write(user: str) -> str:
+    return SQL_ALTER_ROLE_READ_WRITE.format(user=sql_ident(user))
+
 
 TableName = tuple[str, str, str]  # database, schema, table
 
