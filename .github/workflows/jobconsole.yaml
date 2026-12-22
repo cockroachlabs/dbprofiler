@@ -1,0 +1,70 @@
+name: Job Console
+
+# The Job Console under jobconsole/ is a separate tool from dbprofiler.py, with its
+# own dependencies and rules (.claude/rules/jobconsole.md). This workflow runs only
+# when it changes; ci.yaml keeps covering dbprofiler.py.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "jobconsole/**"
+      - ".github/workflows/jobconsole*.yaml"
+  pull_request:
+    paths:
+      - "jobconsole/**"
+      - ".github/workflows/jobconsole*.yaml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: jobconsole
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Unit tests
+        run: pytest -v tests/unit
+
+  # dbprofiler's root `python -m unittest` must keep discovering only its own
+  # tests. If a stray __init__.py ever pulled jobconsole/ into that run, the
+  # count would change; the isolation unit test checks the cause, this checks
+  # the effect.
+  root-unittest-unaffected:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Root discovery finds no Job Console tests
+        run: |
+          set -euo pipefail
+          python -m unittest discover -v 2>&1 | tee /tmp/discover.log >/dev/null
+          if grep -E '(^|[ (])(jobconsole|tests\.unit)' /tmp/discover.log; then
+            echo "root unittest discovery picked up Job Console tests" >&2
+            exit 1
+          fi

@@ -34,7 +34,7 @@ jobconsole/
 ├── src/jobconsole/
 │   ├── __init__.py             # VERSION
 │   ├── sql.py                  # every SQL statement, as named constants
-│   ├── control/schema.sql      # control-database DDL
+│   ├── safety.py               # the review guard that audits sql.py
 │   ├── control/store.py        # reads and writes control tables
 │   ├── model.py                # Run, Task, Edge, Event, HealthSample dataclasses
 │   ├── sizing.py               # size classes and the sizing block
@@ -69,35 +69,38 @@ jobconsole/
 `jobconsole/tests/unit/test_smoke.py`, `.claude/rules/jobconsole.md`,
 `.github/workflows/jobconsole.yaml`, `jobconsole/README.md`.
 
-- [ ] Write `test_smoke.py`: imports `jobconsole` and asserts `VERSION` is a string.
-- [ ] Add `pyproject.toml` (src layout; deps: fastapi, uvicorn, psycopg[binary]; dev: pytest,
+- [x] Write `test_smoke.py`: imports `jobconsole` and asserts `VERSION` is a string.
+- [x] Add `pyproject.toml` (src layout; deps: fastapi, uvicorn, psycopg[binary]; dev: pytest,
       ruff, httpx).
-- [ ] CI workflow, triggered on changes under `jobconsole/**` and its own workflow file:
-      ruff, `pytest jobconsole/tests/unit`, and an integration job with a
-      `cockroachdb/cockroach:v25.4.x` single-node insecure service container that fails if the
-      integration suite would skip.
-- [ ] Prove isolation: `python -m unittest -v` at the root runs the same test count as on
+- [x] CI workflow, triggered on changes under `jobconsole/**` and its own workflow file:
+      ruff, `pytest jobconsole/tests/unit`, and a job proving root `unittest` discovery
+      finds no Job Console tests.
+- [ ] Integration job with a `cockroachdb/cockroach:v25.4.x` single-node insecure service
+      container that fails if the integration suite would skip (lands with Task 2, the
+      first integration test).
+- [x] Prove isolation: `python -m unittest -v` at the root runs the same test count as on
       `main`, and `python dbprofiler.py --check-safety` still passes.
 
 ## Task 1: SQL constants and a review guard
 
-**Files:** `src/jobconsole/sql.py`, `tests/unit/test_sql_guard.py`.
+**Files:** `src/jobconsole/sql.py`, `src/jobconsole/safety.py`, `tests/unit/test_safety.py`.
 
-- [ ] Test: every `*.py` under `src/jobconsole/` except `sql.py` contains no string literal
+- [x] Test: every `*.py` under `src/jobconsole/` except `sql.py` contains no string literal
       that starts with a SQL keyword (`SELECT`, `CREATE`, `ALTER`, `DROP`, `SET`, `SHOW`,
       `BEGIN`, `IMPORT`, `PAUSE`, `RESUME`, `CANCEL`), using `ast`.
-- [ ] Test: no constant in `sql.py` contains `count(` (case-insensitive) or `SET CLUSTER SETTING`.
-- [ ] Test: no constant issues `PAUSE JOB`, `RESUME JOB` or `CANCEL JOB` except the three
+- [x] Test: no constant in `sql.py` contains `count(` (case-insensitive) or `SET CLUSTER SETTING`.
+- [x] Test: no constant issues `PAUSE JOB`, `RESUME JOB` or `CANCEL JOB` except the three
       constants that take a job ID the controller started.
-- [ ] Add the constants the later tasks need, one at a time, as each task requires them.
+- [x] Add the constants the later tasks need, one at a time, as each task requires them.
 
 ## Task 2: Control database
 
-**Files:** `control/schema.sql`, `control/store.py`, `model.py`,
+**Files:** `sql.py` (DDL constants), `control/store.py`, `model.py`,
 `tests/integration/test_store.py`.
 
 - [ ] Schema from the design spec (clusters, runs, tasks, task_edges, events, health_samples,
-      suggestions), applied idempotently with a schema-version row.
+      suggestions) as `SQL_CONTROL_DDL_*` constants in `sql.py`, applied idempotently with a
+      schema-version row. Not a `schema.sql` file: the repository ignores `**/schema.sql`.
 - [ ] Store functions: create run, add tasks and edges, set desired state, claim and renew a
       per-cluster lease (`UPDATE ... WHERE controller_lease_until < now()`), append event,
       list ready tasks (all edges succeeded, no running task shares a resource key).

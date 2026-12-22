@@ -33,3 +33,9 @@ dist/
 
 # macOS
 .DS_Store
+
+# Job Console local environments and UI build output
+jobconsole/.venv/
+jobconsole/ui/node_modules/
+jobconsole/ui/dist/
+jobconsole/src/*.egg-info/
