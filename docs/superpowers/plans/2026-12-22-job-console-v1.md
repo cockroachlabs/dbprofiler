@@ -123,21 +123,21 @@ jobconsole/
 
 **Files:** `health/rules.py`, `tests/unit/test_rules.py`.
 
-- [ ] Baseline from the first quiet window outside any blackout.
-- [ ] P99 limit: max(1.5 x baseline, baseline + 20 ms) unless set.
-- [ ] Table-driven tests for each row of the spec's threshold table, at hold and pause.
-- [ ] Pause needs two consecutive bad readings; stale or unavailable metrics give hold;
+- [x] Baseline from the first quiet window outside any blackout.
+- [x] P99 limit: max(1.5 x baseline, baseline + 20 ms) unless set.
+- [x] Table-driven tests for each row of the spec's threshold table, at hold and pause.
+- [x] Pause needs two consecutive bad readings; stale or unavailable metrics give hold;
       a dead node or disk under the floor gives stop.
-- [ ] Each result carries a one-line reason naming the metric, value and limit.
+- [x] Each result carries a one-line reason naming the metric, value and limit.
 
 ## Task 5: Sizing
 
 **Files:** `sizing.py`, `tests/unit/test_sizing.py`.
 
-- [ ] Index-rebuild classes at the spec's thresholds, boundaries tested on both sides.
-- [ ] `sizing` block: class, work bytes, estimated seconds from a per-class bytes/s rate,
+- [x] Index-rebuild classes at the spec's thresholds, boundaries tested on both sides.
+- [x] `sizing` block: class, work bytes, estimated seconds from a per-class bytes/s rate,
       reason string.
-- [ ] Rates update from finished tasks (simple moving average per class).
+- [x] Rates update from finished tasks (simple moving average per class).
 
 ## Task 6: Index-rebuild planner
 
