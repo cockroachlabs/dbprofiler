@@ -1,0 +1,244 @@
+# Job Console v1 Implementation Plan
+
+> **For agentic workers:** Use superpowers:subagent-driven-development (recommended) or
+> superpowers:executing-plans to implement this plan task by task. Steps use checkbox
+> (`- [ ]`) syntax for tracking.
+
+**Goal:** Ship v1 of the Job Console described in
+`docs/superpowers/specs/2026-12-22-job-console-design.md`: a self-serve service that rebuilds
+secondary indexes on a CockroachDB Cloud Advanced (v25.4) cluster under health-aware control,
+with a web UI to watch and steer it.
+
+**Out of v1:** the migration processor, self-hosted metric adapters, SSO, the LLM advisor
+(the `suggestions` table ships; the advisor itself is the last, optional task).
+
+**Tech stack:** Python 3.11+, FastAPI, uvicorn, psycopg 3 (CockroachDB speaks the PostgreSQL
+wire protocol), pytest. UI: React + TypeScript built with Vite, served as static files by the
+backend. One container image.
+
+**Guidance:** Follow `.claude/rules/jobconsole.md`. `dbprofiler.py`'s rules in
+`.claude/rules/development.md` do not apply under `jobconsole/`, and nothing here may change
+`dbprofiler.py`, its tests, its safety audit or its release. Test-driven: failing test first.
+Do not commit unless the user explicitly authorizes it. The repository is public: no customer
+names, internal systems or real connection strings anywhere.
+
+---
+
+## Repository layout
+
+```text
+jobconsole/
+├── README.md
+├── pyproject.toml              # runtime deps + [dev] extras; not used by dbprofiler.py
+├── Dockerfile
+├── src/jobconsole/
+│   ├── __init__.py             # VERSION
+│   ├── sql.py                  # every SQL statement, as named constants
+│   ├── control/schema.sql      # control-database DDL
+│   ├── control/store.py        # reads and writes control tables
+│   ├── model.py                # Run, Task, Edge, Event, HealthSample dataclasses
+│   ├── sizing.py               # size classes and the sizing block
+│   ├── health/metrics.py       # SQL metrics adapter (kv_node_status, kv_store_status)
+│   ├── health/rules.py         # baselines, P99 limit, levels, two-reading rule
+│   ├── controller/lanes.py     # caps, current concurrency, grow/shrink
+│   ├── controller/admission.py # disk, memory, blackout, resource-key checks
+│   ├── controller/loop.py      # tick, reconcile desired state, lease
+│   ├── processors/base.py      # Planner and Executor protocols
+│   ├── processors/index_rebuild/planner.py
+│   ├── processors/index_rebuild/executor.py
+│   ├── preflight.py
+│   ├── api/app.py              # FastAPI routes, local-user auth, static UI
+│   └── cli.py                  # jobconsole plan | run | pause | resume | status
+├── ui/                         # Vite + React + TypeScript
+└── tests/                      # no __init__.py, so dbprofiler's root `unittest` skips it
+    ├── fixtures/               # recorded, synthetic query results (CSV/JSON)
+    ├── unit/
+    └── integration/            # needs a local CockroachDB; skipped unless configured
+.claude/rules/jobconsole.md
+.github/workflows/jobconsole.yaml
+```
+
+`python -m unittest` at the repository root must keep discovering only dbprofiler's tests.
+`jobconsole/` and `jobconsole/tests/` therefore carry no `__init__.py`.
+
+---
+
+## Task 0: Scaffolding, rules and CI
+
+**Files:** `jobconsole/pyproject.toml`, `jobconsole/src/jobconsole/__init__.py`,
+`jobconsole/tests/unit/test_smoke.py`, `.claude/rules/jobconsole.md`,
+`.github/workflows/jobconsole.yaml`, `jobconsole/README.md`.
+
+- [ ] Write `test_smoke.py`: imports `jobconsole` and asserts `VERSION` is a string.
+- [ ] Add `pyproject.toml` (src layout; deps: fastapi, uvicorn, psycopg[binary]; dev: pytest,
+      ruff, httpx).
+- [ ] CI workflow, triggered on changes under `jobconsole/**` and its own workflow file:
+      ruff, `pytest jobconsole/tests/unit`, and an integration job with a
+      `cockroachdb/cockroach:v25.4.x` single-node insecure service container that fails if the
+      integration suite would skip.
+- [ ] Prove isolation: `python -m unittest -v` at the root runs the same test count as on
+      `main`, and `python dbprofiler.py --check-safety` still passes.
+
+## Task 1: SQL constants and a review guard
+
+**Files:** `src/jobconsole/sql.py`, `tests/unit/test_sql_guard.py`.
+
+- [ ] Test: every `*.py` under `src/jobconsole/` except `sql.py` contains no string literal
+      that starts with a SQL keyword (`SELECT`, `CREATE`, `ALTER`, `DROP`, `SET`, `SHOW`,
+      `BEGIN`, `IMPORT`, `PAUSE`, `RESUME`, `CANCEL`), using `ast`.
+- [ ] Test: no constant in `sql.py` contains `count(` (case-insensitive) or `SET CLUSTER SETTING`.
+- [ ] Test: no constant issues `PAUSE JOB`, `RESUME JOB` or `CANCEL JOB` except the three
+      constants that take a job ID the controller started.
+- [ ] Add the constants the later tasks need, one at a time, as each task requires them.
+
+## Task 2: Control database
+
+**Files:** `control/schema.sql`, `control/store.py`, `model.py`,
+`tests/integration/test_store.py`.
+
+- [ ] Schema from the design spec (clusters, runs, tasks, task_edges, events, health_samples,
+      suggestions), applied idempotently with a schema-version row.
+- [ ] Store functions: create run, add tasks and edges, set desired state, claim and renew a
+      per-cluster lease (`UPDATE ... WHERE controller_lease_until < now()`), append event,
+      list ready tasks (all edges succeeded, no running task shares a resource key).
+- [ ] Integration tests against local CockroachDB: two controllers race for one lease and
+      exactly one wins; a task with an unfinished dependency is never listed as ready.
+
+## Task 3: Metrics over SQL
+
+**Files:** `health/metrics.py`, `tests/unit/test_metrics.py`,
+`tests/fixtures/kv_node_status.json`, `tests/fixtures/kv_store_status.json`.
+
+- [ ] Fixture rows with synthetic values for 3 nodes, one row 45 s stale.
+- [ ] Parse into per-node samples: CPU, rss/totalmem, query count, contended count, P99,
+      RTT; per-store: `admission.io.overload`, `storage.l0-sublevels`, `capacity.available`.
+- [ ] Rates from counter deltas between two samples; counter resets handled.
+- [ ] A row older than 30 s is reported as stale; a query timeout is reported as unavailable.
+- [ ] Integration test: real `kv_node_status` returns every key the parser needs.
+
+## Task 4: Health rules
+
+**Files:** `health/rules.py`, `tests/unit/test_rules.py`.
+
+- [ ] Baseline from the first quiet window outside any blackout.
+- [ ] P99 limit: max(1.5 x baseline, baseline + 20 ms) unless set.
+- [ ] Table-driven tests for each row of the spec's threshold table, at hold and pause.
+- [ ] Pause needs two consecutive bad readings; stale or unavailable metrics give hold;
+      a dead node or disk under the floor gives stop.
+- [ ] Each result carries a one-line reason naming the metric, value and limit.
+
+## Task 5: Sizing
+
+**Files:** `sizing.py`, `tests/unit/test_sizing.py`.
+
+- [ ] Index-rebuild classes at the spec's thresholds, boundaries tested on both sides.
+- [ ] `sizing` block: class, work bytes, estimated seconds from a per-class bytes/s rate,
+      reason string.
+- [ ] Rates update from finished tasks (simple moving average per class).
+
+## Task 6: Index-rebuild planner
+
+**Files:** `processors/index_rebuild/planner.py`, `tests/unit/test_planner.py`,
+`tests/fixtures/table_indexes.csv`, `tests/fixtures/span_stats.csv`.
+
+- [ ] From fixtures, produce one task per secondary index with impact JSON and
+      `resource_keys = ["table:<id>"]`; primary keys are skipped.
+- [ ] Table bytes from span stats; row counts from statistics only when present.
+- [ ] Hinted indexes flagged from a statement-statistics fixture.
+- [ ] Large or huge tables with two or more indexes get the statistics graph (off, rebuilds,
+      restore), unless automatic statistics are already off for the table or the cluster.
+      The restore task records the exact original form (`RESET` or explicit value).
+- [ ] Dry-run plan output: every task in order with size, flags and ETA.
+
+## Task 7: Index-rebuild executor
+
+**Files:** `processors/index_rebuild/executor.py`, `tests/unit/test_executor.py`,
+`tests/integration/test_rebuild.py`.
+
+- [ ] The six steps as separate idempotent functions; each starts by detecting whether it
+      already happened (for example `__rb` exists and is public).
+- [ ] Swap runs in its own session: `SET autocommit_before_ddl = false`,
+      `BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE`, both renames, `COMMIT`.
+- [ ] Integration test: pollers run a hinted query in a loop while 20 swaps run; zero
+      "index not found" errors. A control run with plain renames under
+      `autocommit_before_ddl = true` shows errors, proving the test can fail.
+- [ ] Integration test: kill the executor after each step in turn; a re-run finishes with no
+      leftover `__rb` or `__rb_old` index and the original definition intact.
+- [ ] Integration test: statistics graph turns collection off, the rebuild triggers no refresh,
+      and the restore puts back the original form.
+
+## Task 8: Lanes and admission
+
+**Files:** `controller/lanes.py`, `controller/admission.py`, `tests/unit/test_lanes.py`,
+`tests/unit/test_admission.py`.
+
+- [ ] Caps huge 1, large 2, medium 4, small 8; start at half; +1 slot after 10 healthy minutes
+      to the lane with most queued work; halve on pause; pause order huge then large.
+- [ ] Admission rejects a task that would breach the disk floor, the memory share
+      (buffer size x running backfills), the next blackout, or a held resource key; each
+      rejection has a reason.
+- [ ] A schema change the console did not start locks its table.
+
+## Task 9: Controller loop
+
+**Files:** `controller/loop.py`, `tests/unit/test_loop.py`, `tests/integration/test_loop.py`.
+
+- [ ] One tick: read health, reconcile desired states, shed or admit, run the next step of each
+      admitted task, write events.
+- [ ] Pause loop: up to 3 re-checks (2 min, 5 min for disk I/O), resume or stop; the same
+      build paused 3 times stops the run.
+- [ ] Stop: pause own jobs, restore table settings, make hidden old indexes visible, alert.
+- [ ] Loss of the control database for two intervals pauses own jobs and exits.
+- [ ] Unit tests drive the loop with a fake clock, fake metrics and a fake executor.
+
+## Task 10: Preflight
+
+**Files:** `preflight.py`, `tests/unit/test_preflight.py`,
+`tests/integration/test_privileges.py`.
+
+- [ ] Checks: version in the support matrix, session defaults, metrics readable, free disk,
+      backup schedules readable, and each privilege in the spec's table.
+- [ ] Output lists every missing item with the exact `GRANT` that fixes it.
+- [ ] Integration test: a user with only the documented privileges passes and can run a full
+      rebuild; removing any one privilege makes preflight name it.
+- [ ] Stores the cluster profile (nodes, memory, disk, buffer setting, backups).
+
+## Task 11: API and CLI
+
+**Files:** `api/app.py`, `cli.py`, `tests/unit/test_api.py`.
+
+- [ ] Routes: clusters, runs (create from dry-run, approve), tasks, desired-state changes,
+      events, health samples, gates.
+- [ ] Local users with viewer, operator and admin roles; every action logged with the user.
+- [ ] CLI commands are thin wrappers over the same store functions.
+- [ ] Credentials never appear in responses, logs or events (planted-value test).
+
+## Task 12: UI
+
+**Files:** `ui/`.
+
+- [ ] Health strip, metric charts with hold and pause lines and pause/resume markers.
+- [ ] Run graph: lane tracks, slot sub-tracks, tasks at real times, dependency edges, small
+      lane as a band, phase strip with counts.
+- [ ] Controls, gate approval, dry-run review, event log, other-jobs summary line.
+- [ ] Playwright smoke test against a seeded control database.
+
+## Task 13: Container and release
+
+**Files:** `jobconsole/Dockerfile`, `.github/workflows/jobconsole-release.yaml`.
+
+- [ ] Multi-stage build: UI assets, then a slim Python image.
+- [ ] Release on tags `jobconsole-v*` only, so dbprofiler's `v*` release is untouched.
+- [ ] Support bundle command: plan, events, health samples; planted-credential test proves
+      none leaks.
+
+## Task 14: Cloud Advanced verification
+
+- [ ] Re-run the privilege, metrics, refresh-interval and statistics checks on a Cloud
+      Advanced v25.4 cluster and record the results in the spec.
+- [ ] Pilot: one schema of a test cluster, then a full dry run.
+
+## Task 15 (optional): LLM advisor
+
+- [ ] Read-only advisor user; explains pauses, reviews the dry-run plan, answers questions,
+      writes the run report; writes only to `suggestions`. Off by default.

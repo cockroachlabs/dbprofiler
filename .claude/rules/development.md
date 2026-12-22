@@ -3,6 +3,12 @@
 This repository ships a single auditable Python script. The rules below exist to keep
 that property true.
 
+These rules govern `dbprofiler.py`, its tests, and everything outside `jobconsole/`. The
+Job Console under `jobconsole/` is a separate tool with its own rules in
+`.claude/rules/jobconsole.md`. Two rules apply to both: the **Credentials** and **Public
+repository** sections below. Nothing under `jobconsole/` may change `dbprofiler.py`, its
+tests, its safety audit, or its release.
+
 ## Single-file discipline
 
 - Everything the tool does lives in `dbprofiler.py`. Do not split it into a package.
