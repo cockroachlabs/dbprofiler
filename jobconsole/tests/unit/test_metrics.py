@@ -59,6 +59,15 @@ def test_fresh_rows_make_an_ok_snapshot(nodes, stores):
     assert snap.stale_nodes == ()
 
 
+def test_a_node_that_has_not_reported_yet_counts_as_stale(nodes, stores):
+    # A node publishes its first status row with every metric at zero, before its
+    # first real metrics pass. Zero total memory is the tell: no node has none.
+    fresh = replace(nodes[0], cpu_fraction=0.0, rss_bytes=0.0, total_mem_bytes=0.0)
+    snap = metrics.Snapshot.from_samples([fresh, nodes[1]], stores[:2])
+    assert snap.status == "stale"
+    assert snap.stale_nodes == (1,)
+
+
 def test_no_rows_is_unavailable():
     assert metrics.Snapshot.from_samples([], []).status == "unavailable"
 

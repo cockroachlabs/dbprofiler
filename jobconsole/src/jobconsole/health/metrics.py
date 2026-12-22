@@ -1,7 +1,8 @@
 """Cluster metrics read over SQL from crdb_internal.kv_node_status and kv_store_status.
 
-Each node refreshes its row about every 10 seconds. A row older than STALE_AFTER_SECONDS
-means that node's numbers cannot be trusted; a query that fails or times out means no
+Each node refreshes its row about every 10 seconds. A row older than STALE_AFTER_SECONDS,
+or the all-zero row a node publishes before its first metrics pass, means that node's
+numbers cannot be trusted; a query that fails or times out means no
 numbers at all. The health rules treat both as reasons to hold, never as healthy.
 """
 
@@ -42,6 +43,12 @@ class NodeSample:
     p99_seconds: float | None
     rtt_seconds: float | None
     live_nodes: float | None
+
+    @property
+    def not_reporting(self) -> bool:
+        """A just-started node publishes its first row with every metric at zero, before
+        its first metrics pass. No node has zero total memory, so that is the tell."""
+        return not self.total_mem_bytes
 
     @property
     def memory_fraction(self) -> float | None:
@@ -114,7 +121,9 @@ class Snapshot:
         nodes, stores = tuple(nodes), tuple(stores)
         if not nodes:
             return cls(status="unavailable", error="no node status rows")
-        stale = tuple(n.node_id for n in nodes if n.age_seconds > STALE_AFTER_SECONDS)
+        stale = tuple(
+            n.node_id for n in nodes if n.age_seconds > STALE_AFTER_SECONDS or n.not_reporting
+        )
         return cls(status="stale" if stale else "ok", nodes=nodes, stores=stores, stale_nodes=stale)
 
     @classmethod
