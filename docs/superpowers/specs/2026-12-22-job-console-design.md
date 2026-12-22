@@ -243,13 +243,19 @@ medium 4, small 8. After 10 minutes at green with clear headroom, add one slot t
 the most queued work. On pause, halve the lanes and pause huge tasks first, then large; let
 small tasks finish.
 
+A task waiting out a health window (after hiding or swapping an index) runs no build, so it
+gives back its lane slot while it waits. It keeps its table, so nothing else starts on that table,
+and its disk bytes still count against the floor. Pausing to shed load never picks it.
+
 ### Admission check per task
 
 - Extra disk (index bytes times replication factor) fits above the free-disk floor, counting
   what running tasks will still add.
-- Running backfills times their buffer stay under a share of node RAM. The buffer limit is the
-  internal setting `schemachanger.backfiller.max_buffer_size` (512 MiB by default in v25.4),
-  read at preflight together with each node's memory.
+- On every node, the memory it reports now (`sys.rss`) plus an estimate per build that RSS
+  cannot show yet (this one, and any admitted in the last minute; 1 GiB each by default)
+  stays under the memory hold line. Measured on a local v25.4.0 cluster, RSS rose 1.5 to 4 GB
+  per busy node while index builds ran, about the same with a 64 MiB or the default 512 MiB
+  `schemachanger.backfiller.max_buffer_size`, so the buffer setting does not predict memory.
 - The task's estimated time ends before the next blackout (full backups, business hours).
 - No running task shares its resource keys. A schema change the console did not start also
   locks its table.

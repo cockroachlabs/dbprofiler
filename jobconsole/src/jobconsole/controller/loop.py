@@ -79,6 +79,9 @@ class LoopPolicy:
     control_loss_ticks: int = 2
     # Unexpected errors in a row from one step before its task fails.
     max_step_errors: int = 3
+    # How long after admission a build counts against memory on its estimate, before
+    # the RSS that nodes report can be trusted to include it.
+    memory_ramp_seconds: float = 60.0
 
 
 # --- the interfaces -------------------------------------------------------------------
@@ -178,8 +181,13 @@ class Controller:
 
         self._inflight: dict[UUID, tuple[str, Future[StepResult]]] = {}
         self._holds: dict[UUID, float | None] = {}  # task -> when its green window began
+        # Tasks past their heavy work: a step that asks for a health window has finished
+        # its build, so the task gives back its lane slot (keeping its resource keys and
+        # its disk) and runs its remaining light steps without one.
+        self._slot_free: set[UUID] = set()
         self._step_errors: dict[UUID, int] = {}
         self._waiting: dict[UUID, tuple[str, ...]] = {}
+        self._ramp_started: dict[UUID, float] = {}  # backfill task -> when it was admitted
         self._pause_counts: dict[UUID, int] | None = None
         self._episode: _Episode | None = None
         self._level: str | None = None
@@ -226,13 +234,9 @@ class Controller:
             return "waiting_for_approval"
         if run.state != "running":
             return run.state
-        if self._pause_counts is None:
-            self._pause_counts = {}
-            for e in c.list_events():
-                if e.kind == "task_paused" and e.detail.get("by") == "health" and e.task_id:
-                    self._pause_counts[e.task_id] = self._pause_counts.get(e.task_id, 0) + 1
-
         tasks = c.tasks()
+        if self._pause_counts is None:
+            self._seed(c.list_events(), tasks)
         self._remember(tasks)
         verdict = self.health.evaluate(
             now,
@@ -299,6 +303,33 @@ class Controller:
         return "running"
 
     # --- bookkeeping -------------------------------------------------------------------
+
+    def _seed(self, events: Sequence[model.Event], tasks: Iterable[model.Task]) -> None:
+        """Rebuild what a restart lost from the event log: health pause counts, and
+        which running tasks are past their heavy work or still waiting out a window.
+        A window that was under way starts again: never skipped, at worst repeated."""
+        self._pause_counts = {}
+        last: dict[UUID, str] = {}
+        windowed: set[UUID] = set()
+        for e in events:
+            if e.task_id is None:
+                continue
+            last[e.task_id] = e.kind
+            if e.kind == "held_for_health_window":
+                windowed.add(e.task_id)
+            if e.kind == "task_paused" and e.detail.get("by") == "health":
+                self._pause_counts[e.task_id] = self._pause_counts.get(e.task_id, 0) + 1
+        for t in tasks:
+            if t.state not in model.HOLDING_STATES:
+                continue
+            if t.id in windowed:
+                self._slot_free.add(t.id)
+            if last.get(t.id) == "held_for_health_window":
+                self._holds[t.id] = None
+
+    def _in_lane(self, task: model.Task) -> bool:
+        """Whether a task takes a slot in its lane: running, and not past its build."""
+        return task.state == "running" and task.id not in self._slot_free
 
     def _remember(self, tasks: Iterable[model.Task]) -> None:
         self._holding = {t.id: t for t in tasks if t.state in model.HOLDING_STATES}
@@ -399,10 +430,12 @@ class Controller:
             c.set_task_state(task.id, "succeeded")
             self._event(task, "succeeded", {})
             self._holds.pop(task.id, None)
+            self._slot_free.discard(task.id)
             return
         c.set_task_step(task.id, following[0], jobs)
         if result.hold_for_health_window:
             self._holds[task.id] = None
+            self._slot_free.add(task.id)
             self._event(
                 task,
                 "held_for_health_window",
@@ -414,6 +447,7 @@ class Controller:
         self._event(task, "failed", {"step": step, "error": error})
         self._alert(f"Task {task.name} failed: {error}")
         self._holds.pop(task.id, None)
+        self._slot_free.discard(task.id)
 
     # --- operator requests -------------------------------------------------------------
 
@@ -432,6 +466,7 @@ class Controller:
         self._event(task, "task_cancelled", {"job_ids": list(jobs), "restored": restored})
         self._inflight.pop(task.id, None)
         self._holds.pop(task.id, None)
+        self._slot_free.discard(task.id)
 
     def _cancel_run(self, tasks: Sequence[model.Task]) -> None:
         for t in tasks:
@@ -487,7 +522,8 @@ class Controller:
                 running = sum(
                     1
                     for t in tasks
-                    if t.size_class == cls and (t.state == "running" or t in resumed)
+                    if t.size_class == cls
+                    and (self._in_lane(t) or (t in resumed and t.id not in self._slot_free))
                 )
                 self.lanes.make_room(cls, running)
             self._event(None, "resumed", {"rechecks": episode.rechecks + 1, "level": verdict.level})
@@ -505,7 +541,7 @@ class Controller:
         self.lanes.halve()
         running: dict[str, list[model.Task]] = {cls: [] for cls in LANE_ORDER}
         for t in tasks:
-            if t.state == "running":
+            if self._in_lane(t):
                 running[t.size_class].append(t)
         chosen = self.lanes.to_pause(running)
         io = any(f.metric == "io" for f in verdict.findings)
@@ -613,18 +649,22 @@ class Controller:
         holding = [t for t in tasks if t.state in model.HOLDING_STATES]
         held = {k: t.name for t in holding for k in t.resource_keys}
         running = {
-            cls: sum(t.size_class == cls and t.state == "running" for t in tasks)
-            for cls in LANE_ORDER
+            cls: sum(t.size_class == cls and self._in_lane(t) for t in tasks) for cls in LANE_ORDER
         }
         pending_disk = 0.0
-        backfills = 0
         for t in holding:
             try:
                 s = Sizing.from_spec(t.spec)
             except (KeyError, ValueError, TypeError):
                 continue
             pending_disk += s.disk_bytes * policy.replication_factor
-            backfills += int(s.backfill and t.state == "running")
+        running_ids = {t.id for t in tasks if t.state == "running"}
+        self._ramp_started = {
+            tid: at
+            for tid, at in self._ramp_started.items()
+            if tid in running_ids and now - at < self.policy.memory_ramp_seconds
+        }
+        ramping = len(self._ramp_started)
         try:
             foreign = admission.foreign_locks(self.target.schema_changes(), own_keys=held)
         except Exception as e:  # noqa: BLE001 - without it no table is known to be free
@@ -650,9 +690,11 @@ class Controller:
                 t.resource_keys,
                 now=now,
                 stores=snap.stores,
+                nodes=snap.nodes,
+                stale_nodes=snap.stale_nodes,
                 load=admission.Load(
                     pending_disk_bytes=pending_disk,
-                    running_backfills=backfills,
+                    ramping_backfills=ramping,
                     held_keys=held,
                     foreign_keys=foreign,
                 ),
@@ -673,7 +715,9 @@ class Controller:
             running[t.size_class] += 1
             held.update(dict.fromkeys(t.resource_keys, t.name))
             pending_disk += sizing.disk_bytes * policy.replication_factor
-            backfills += int(sizing.backfill)
+            if sizing.backfill:
+                self._ramp_started[t.id] = now
+                ramping += 1
         return queued
 
     def _record_jobs(self, tasks: Iterable[model.Task]) -> None:

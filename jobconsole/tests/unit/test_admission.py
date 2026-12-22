@@ -1,14 +1,16 @@
 """Admission: whether one ready task may start now, and if not, why."""
 
+import dataclasses
 from datetime import UTC, datetime
 
 import pytest
 
 from jobconsole.controller import admission as ad
-from jobconsole.health.metrics import StoreSample
+from jobconsole.health.metrics import NodeSample, StoreSample
 from jobconsole.sizing import GB, MB, Sizing
 
 MiB = 1024 * 1024
+GiB = 1024 * MiB
 NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC).timestamp()
 
 
@@ -29,10 +31,29 @@ STORES = (_store(1, 100 * GB, 50 * GB), _store(2, 100 * GB, 50 * GB), _store(3, 
 POLICY = ad.AdmissionPolicy(
     disk_free_floor=0.20,
     replication_factor=3,
-    node_memory_bytes=8 * GB,
-    backfill_buffer_bytes=512 * MiB,
-    memory_share=0.25,
+    memory_hold=0.80,
+    backfill_memory_bytes=1 * GiB,
 )
+
+
+def _node(node_id, rss, total=8 * GB):
+    return NodeSample(
+        node_id=node_id,
+        updated_epoch=NOW,
+        age_seconds=1.0,
+        cpu_fraction=0.1,
+        rss_bytes=rss,
+        total_mem_bytes=total,
+        query_count=0.0,
+        contended_count=0.0,
+        p99_seconds=0.01,
+        rtt_seconds=0.001,
+        live_nodes=2.0,
+    )
+
+
+# Two 8 GB nodes using 2 GB and 3 GB.
+NODES = (_node(1, 2 * GB), _node(2, 3 * GB))
 
 
 def _sizing(disk_bytes=1 * GB, est_seconds=600, backfill=True, size_class="large"):
@@ -46,12 +67,23 @@ def _sizing(disk_bytes=1 * GB, est_seconds=600, backfill=True, size_class="large
     )
 
 
-def _check(sizing=None, keys=("table:110",), load=None, blackouts=(), stores=STORES, policy=POLICY):
+def _check(
+    sizing=None,
+    keys=("table:110",),
+    load=None,
+    blackouts=(),
+    stores=STORES,
+    policy=POLICY,
+    nodes=NODES,
+    stale=(),
+):
     return ad.check(
         sizing or _sizing(),
         keys,
         now=NOW,
         stores=stores,
+        nodes=nodes,
+        stale_nodes=stale,
         load=load or ad.Load(),
         policy=policy,
         blackouts=blackouts,
@@ -109,25 +141,51 @@ def test_a_task_that_writes_nothing_skips_the_disk_check():
 # --- memory ---------------------------------------------------------------------------
 
 
-def test_running_backfills_times_their_buffer_stay_under_a_share_of_node_memory():
-    # 25% of 8 GB is 2 GB: three 512 MiB buffers (1.61 GB) fit, a fourth (2.15 GB) does not.
-    assert _check(load=ad.Load(running_backfills=2)).admitted
-    decision = _check(load=ad.Load(running_backfills=3))
+def test_memory_is_judged_on_the_busiest_nodes_live_rss_plus_one_gib_per_build():
+    # Measured on v25.4: RSS rises 1.5-4 GB per busy node while builds run, whatever
+    # the backfill buffer setting, so admission reads what nodes use now.
+    # Node 2 uses 3 GB of 8: + 1 GiB = 4.07 GB, 51%: fine.
+    assert _check().admitted
+    # Builds admitted moments ago have not shown up in RSS yet: each counts 1 GiB.
+    # 3 GB + 3 x 1.07 GB = 6.22 GB, 78%: fine. A fourth reaches 91%.
+    assert _check(load=ad.Load(ramping_backfills=2)).admitted
+    decision = _check(load=ad.Load(ramping_backfills=3))
     assert not decision.admitted
     assert decision.reasons == (
-        "Memory: 4 backfills x 536.9 MB buffer = 2.1 GB over 25% of 8.0 GB node memory (2.0 GB)",
+        "Memory: node 2 would reach 91% (3.0 GB used + 4 builds x 1.1 GB of 8.0 GB), "
+        "over the 80% hold line",
     )
 
 
-def test_a_task_without_a_backfill_takes_no_buffer():
-    assert _check(_sizing(backfill=False), load=ad.Load(running_backfills=10)).admitted
+def test_the_node_closest_to_its_limit_decides_even_if_it_is_not_the_largest():
+    nodes = (_node(1, 2 * GB, total=32 * GB), _node(2, 5.6 * GB))
+    decision = _check(nodes=nodes)  # node 2: 5.6 + 1.07 = 6.67 GB of 8, 83%
+    assert not decision.admitted
+    assert decision.reasons[0].startswith("Memory: node 2 would reach 83%")
+
+
+def test_a_task_without_a_backfill_takes_no_memory():
+    nodes = (_node(1, 7.5 * GB),)
+    assert _check(_sizing(backfill=False), nodes=nodes).admitted
 
 
 def test_unknown_node_memory_refuses_a_backfill():
-    policy = ad.AdmissionPolicy(node_memory_bytes=None)
-    decision = _check(policy=policy)
+    # A node that has just started reports all zeros until its first metrics pass.
+    decision = _check(nodes=(_node(1, 0.0, total=0.0),))
     assert not decision.admitted
-    assert decision.reasons == ("Memory: node memory unknown; preflight has not recorded it",)
+    assert decision.reasons == ("Memory: no node has reported its memory yet",)
+    assert not _check(nodes=()).admitted
+
+
+def test_a_stale_node_is_not_judged_on_its_old_numbers():
+    nodes = (_node(1, 2 * GB), _node(2, 7.9 * GB))
+    assert _check(nodes=nodes, stale=(2,)).admitted
+
+
+def test_a_node_missing_its_rss_refuses_a_backfill():
+    nodes = (_node(1, 2 * GB), dataclasses.replace(_node(2, 0.0), rss_bytes=None))
+    decision = _check(nodes=nodes)
+    assert decision.reasons == ("Memory: node 2 did not report its memory",)
 
 
 # --- blackouts ------------------------------------------------------------------------
@@ -194,7 +252,7 @@ def test_the_consoles_own_schema_change_is_not_a_foreign_lock():
 
 
 def test_every_failed_check_gives_its_own_reason():
-    load = ad.Load(running_backfills=3, held_keys={"table:110": "t"})
+    load = ad.Load(ramping_backfills=3, held_keys={"table:110": "t"})
     decision = _check(_sizing(disk_bytes=40 * GB), load=load)
     assert [r.split(":")[0] for r in decision.reasons] == ["Disk", "Memory", "Resource"]
 

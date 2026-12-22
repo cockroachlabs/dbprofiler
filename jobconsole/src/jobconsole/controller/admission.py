@@ -6,9 +6,11 @@ own one-line reason, so the UI can say exactly what a task waits for:
 - Disk: the extra bytes it keeps until it finishes, times the replication factor, plus
   what running tasks will still add, spread evenly over the stores, leave every store
   at or above the free-disk floor. The fullest store decides.
-- Memory: running backfills, this one included, times the backfill buffer
-  (schemachanger.backfiller.max_buffer_size, read at preflight) stay under a share of
-  the smallest node's memory.
+- Memory: on every fresh node, the RSS it reports now plus an estimated amount per
+  build that has not shown up in RSS yet (this one, and those admitted moments ago)
+  stays under the memory hold line. Measured on v25.4, RSS rose 1.5-4 GB per busy
+  node while builds ran, about the same with a 64 MiB or a 512 MiB backfill buffer, so
+  the buffer setting is no guide: what nodes report is.
 - Blackout: the estimated time ends before the next blackout starts, and no blackout
   is on now.
 - Resource: no task the console runs holds one of its resource keys, and no schema
@@ -25,21 +27,20 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from jobconsole.health.metrics import StoreSample
+from jobconsole.health.metrics import NodeSample, StoreSample
 from jobconsole.sizing import Sizing, human_bytes
 
-MiB = 1024 * 1024
-DEFAULT_BACKFILL_BUFFER_BYTES = 512 * MiB  # v25.4 default of the backfiller buffer setting
+GiB = 1024 * 1024 * 1024
 
 
 @dataclass(frozen=True)
 class AdmissionPolicy:
     disk_free_floor: float = 0.20
     replication_factor: int = 3
-    # The smallest node's memory, from preflight. None until preflight has run.
-    node_memory_bytes: float | None = None
-    backfill_buffer_bytes: int = DEFAULT_BACKFILL_BUFFER_BYTES
-    memory_share: float = 0.25
+    # The health rules' memory hold line: a new build must not take any node past it.
+    memory_hold: float = 0.80
+    # What one build is expected to add to a busy node's RSS before RSS shows it.
+    backfill_memory_bytes: int = 1 * GiB
 
 
 @dataclass(frozen=True)
@@ -60,13 +61,13 @@ class Load:
     """What the console already has in flight.
 
     pending_disk_bytes: replicated bytes running tasks will still add.
-    running_backfills: running tasks whose sizing says they run a backfill.
+    ramping_backfills: backfills admitted so recently that RSS may not show them yet.
     held_keys: resource key -> the task of the console that holds it.
     foreign_keys: resource key -> the schema change the console did not start.
     """
 
     pending_disk_bytes: float = 0.0
-    running_backfills: int = 0
+    ramping_backfills: int = 0
     held_keys: Mapping[str, str] = field(default_factory=dict)
     foreign_keys: Mapping[str, str] = field(default_factory=dict)
 
@@ -106,21 +107,40 @@ def _disk(sizing: Sizing, stores: Sequence[StoreSample], load: Load, policy: Adm
     )
 
 
-def _memory(sizing: Sizing, load: Load, policy: AdmissionPolicy) -> str | None:
+def _memory(
+    sizing: Sizing,
+    nodes: Sequence[NodeSample],
+    stale_nodes: Iterable[int],
+    load: Load,
+    policy: AdmissionPolicy,
+) -> str | None:
     if not sizing.backfill:
         return None
-    if not policy.node_memory_bytes:
-        return "Memory: node memory unknown; preflight has not recorded it"
-    backfills = load.running_backfills + 1
-    used = backfills * policy.backfill_buffer_bytes
-    allowed = policy.node_memory_bytes * policy.memory_share
-    if used <= allowed:
+    stale = set(stale_nodes)
+    fresh = [n for n in nodes if n.node_id not in stale]
+    if not any(n.total_mem_bytes for n in fresh):
+        return "Memory: no node has reported its memory yet"
+    builds = load.ramping_backfills + 1
+    extra = builds * policy.backfill_memory_bytes
+    worst: tuple[float, NodeSample] | None = None
+    for n in fresh:
+        if n.rss_bytes is None or not n.total_mem_bytes:
+            return f"Memory: node {n.node_id} did not report its memory"
+        projected = (n.rss_bytes + extra) / n.total_mem_bytes
+        if worst is None or projected > worst[0]:
+            worst = (projected, n)
+    assert worst is not None  # noqa: S101 - fresh has a node with memory
+    projected, n = worst
+    if projected <= policy.memory_hold:
         return None
+    used = human_bytes(int(n.rss_bytes or 0))
+    total = human_bytes(int(n.total_mem_bytes or 0))
+    each = human_bytes(policy.backfill_memory_bytes)
+    plural = "s" if builds != 1 else ""
     return (
-        f"Memory: {backfills} backfills x {human_bytes(policy.backfill_buffer_bytes)} buffer = "
-        f"{human_bytes(used)} over {_pct(policy.memory_share)} of "
-        f"{human_bytes(int(policy.node_memory_bytes))} node memory "
-        f"({human_bytes(int(allowed))})"
+        f"Memory: node {n.node_id} would reach {_pct(projected)} "
+        f"({used} used + {builds} build{plural} x {each} of {total}), "
+        f"over the {_pct(policy.memory_hold)} hold line"
     )
 
 
@@ -158,6 +178,8 @@ def check(
     *,
     now: float,
     stores: Sequence[StoreSample],
+    nodes: Sequence[NodeSample] = (),
+    stale_nodes: Iterable[int] = (),
     load: Load,
     policy: AdmissionPolicy,
     blackouts: Iterable[Blackout] = (),
@@ -166,7 +188,7 @@ def check(
         r
         for r in (
             _disk(sizing, stores, load, policy),
-            _memory(sizing, load, policy),
+            _memory(sizing, nodes, stale_nodes, load, policy),
             _blackout(sizing, now, blackouts),
         )
         if r is not None

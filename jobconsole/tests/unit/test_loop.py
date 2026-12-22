@@ -11,7 +11,7 @@ from jobconsole import model
 from jobconsole.controller import loop as lp
 from jobconsole.controller.admission import AdmissionPolicy, Blackout
 from jobconsole.controller.lanes import Lanes
-from jobconsole.health.metrics import Snapshot, StoreSample
+from jobconsole.health.metrics import NodeSample, Snapshot, StoreSample
 from jobconsole.health.rules import Finding, Verdict
 from jobconsole.processors.base import StepError, StepResult
 from jobconsole.sizing import GB, Sizing
@@ -175,9 +175,25 @@ def _store(available=80 * GB, capacity=100 * GB):
     )
 
 
+def _node(rss=2 * GB, total=64 * GB):
+    return NodeSample(
+        node_id=1,
+        updated_epoch=1.0,
+        age_seconds=1.0,
+        cpu_fraction=0.1,
+        rss_bytes=rss,
+        total_mem_bytes=total,
+        query_count=0.0,
+        contended_count=0.0,
+        p99_seconds=0.01,
+        rtt_seconds=0.001,
+        live_nodes=1.0,
+    )
+
+
 class FakeTarget:
     def __init__(self) -> None:
-        self.snap = Snapshot(status="ok", stores=(_store(),))
+        self.snap = Snapshot(status="ok", nodes=(_node(),), stores=(_store(),))
         self.changes: list[tuple] = []
         self.paused: list[int] = []
         self.resumed: list[int] = []
@@ -311,9 +327,7 @@ class World:
         self.executor = FakeExecutor()
         self.alerts: list[str] = []
         kwargs.setdefault("submit", inline)
-        kwargs.setdefault(
-            "admission_policy", AdmissionPolicy(node_memory_bytes=64 * GB, disk_free_floor=0.2)
-        )
+        kwargs.setdefault("admission_policy", AdmissionPolicy(disk_free_floor=0.2))
         self.kwargs = kwargs
         self.controller = self.make()
 
@@ -416,15 +430,31 @@ def test_a_dependency_waits_for_the_task_it_depends_on():
 
 
 def test_a_refused_task_logs_why_once_until_the_reason_changes():
-    w = World(admission_policy=AdmissionPolicy(node_memory_bytes=None))
+    w = World()
+    w.target.snap = Snapshot(status="ok", nodes=(_node(rss=0.0, total=0.0),), stores=(_store(),))
     tid = w.control.add(_new("a", backfill=True))
     w.tick(3)
     waiting = [e for e in w.control.events if e.kind == "waiting"]
     assert len(waiting) == 1
     assert waiting[0].task_id == tid
-    assert waiting[0].detail == {
-        "reasons": ["Memory: node memory unknown; preflight has not recorded it"]
-    }
+    assert waiting[0].detail == {"reasons": ["Memory: no node has reported its memory yet"]}
+
+
+def test_builds_admitted_within_the_ramp_window_count_against_memory():
+    # 8 GB node using 4 GB: room under 80% (6.4 GB) for two 1 GiB builds, not three.
+    w = World(submit=HeldRunner())
+    w.target.snap = Snapshot(
+        status="ok", nodes=(_node(rss=4 * GB, total=8 * GB),), stores=(_store(),)
+    )
+    ids = [w.control.add(_new(f"s{i}", backfill=True)) for i in range(4)]
+    w.tick()
+    assert [w.control.task(t).state for t in ids] == ["running", "running", "pending", "pending"]
+    # RSS has not moved yet: the two builds still count as ramping and nothing more fits.
+    w.tick(3)
+    assert w.control.task(ids[2]).state == "pending"
+    # Past the ramp window the live RSS speaks for them; it stayed at 4 GB, so two more fit.
+    w.tick(6)
+    assert w.control.task(ids[2]).state == "running"
 
 
 def test_a_schema_change_the_console_did_not_start_holds_its_table():
@@ -521,6 +551,71 @@ def test_hold_for_health_window_keeps_the_next_step_back_for_one_green_window():
     w.tick(10)
     assert ("a", "swap") in w.executor.calls
     assert "held_for_health_window" in w.control.kinds(tid)
+
+
+def _windowed(w, name, keys=None, size_class="small"):
+    tid = w.control.add(_new(name, size_class=size_class, keys=keys, steps=("hide_old", "swap")))
+    w.executor.script[(name, "hide_old")] = [StepResult(done=True, hold_for_health_window=True)]
+    return tid
+
+
+def test_a_task_waiting_its_health_window_gives_back_its_lane_slot_but_keeps_its_table():
+    one_slot = Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2})  # small starts at 1
+    w = World(lanes=one_slot, policy=lp.LoopPolicy(health_window_seconds=300))
+    a = _windowed(w, "a", keys=("table:1",))
+    same_table = w.control.add(_new("a2", keys=("table:1",)))
+    b = w.control.add(_new("b", keys=("table:2",), steps=("check",)))
+    w.tick()
+    assert w.control.task(b).state == "pending"  # the only slot is a's
+    w.tick()  # a's hide_old asks for a window: its slot goes to b
+    assert w.control.task(a).current_step == "swap"
+    assert w.control.task(b).state in ("running", "succeeded")
+    assert w.control.task(same_table).state == "pending"  # a still holds table:1
+
+
+def test_after_its_window_a_task_finishes_without_taking_a_slot_back():
+    one_slot = Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2})
+    w = World(lanes=one_slot, policy=lp.LoopPolicy(health_window_seconds=300))
+    a = _windowed(w, "a")
+    b = w.control.add(_new("b", steps=("check",)))
+    w.executor.script[("b", "check")] = [StepResult(done=False)] * 100  # b keeps its slot
+    w.tick(3)
+    assert w.control.task(b).state == "running"
+    w.tick(32)
+    assert w.control.task(a).state == "succeeded"
+    assert ("a", "swap") in w.executor.calls
+
+
+def test_a_task_in_its_window_is_not_paused_by_shedding():
+    w = World(submit=inline, policy=lp.LoopPolicy(health_window_seconds=300))
+    a = _windowed(w, "a", size_class="large")
+    w.tick(2)  # a admitted, then waiting in its window
+    runner = HeldRunner()
+    w.controller._submit = runner
+    b = w.control.add(_new("b", size_class="large"))
+    w.tick()
+    assert w.control.task(b).state == "running"
+    w.health.set("pause")
+    w.tick()
+    # Large halves from 1 to 0: b has a build to pause; a has nothing running.
+    assert w.control.task(b).state == "paused"
+    assert w.control.task(a).state == "running"
+
+
+def test_a_restarted_controller_keeps_a_task_waiting_out_its_window_without_a_slot():
+    one_slot = Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2})
+    w = World(lanes=one_slot, policy=lp.LoopPolicy(health_window_seconds=300))
+    a = _windowed(w, "a")
+    w.tick(2)
+    assert w.control.task(a).current_step == "swap"
+    w.controller = w.make(lanes=Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2}))
+    b = w.control.add(_new("b", steps=("check",)))
+    w.executor.script[("b", "check")] = [StepResult(done=False)] * 100
+    w.tick(5)
+    assert ("a", "swap") not in w.executor.calls  # the window starts again, never skipped
+    assert w.control.task(b).state == "running"  # and a still has no slot
+    w.tick(30)
+    assert ("a", "swap") in w.executor.calls
 
 
 def test_a_manual_action_is_recorded_and_alerted_and_the_task_still_succeeds():
