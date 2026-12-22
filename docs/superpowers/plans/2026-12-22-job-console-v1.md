@@ -75,9 +75,9 @@ jobconsole/
 - [x] CI workflow, triggered on changes under `jobconsole/**` and its own workflow file:
       ruff, `pytest jobconsole/tests/unit`, and a job proving root `unittest` discovery
       finds no Job Console tests.
-- [ ] Integration job with a `cockroachdb/cockroach:v25.4.x` single-node insecure service
-      container that fails if the integration suite would skip (lands with Task 2, the
-      first integration test).
+- [x] Integration job with a `cockroachdb/cockroach:v25.4.0` single-node insecure container
+      that fails if the integration suite would skip (landed with Task 2, the first
+      integration test).
 - [x] Prove isolation: `python -m unittest -v` at the root runs the same test count as on
       `main`, and `python dbprofiler.py --check-safety` still passes.
 
@@ -96,15 +96,15 @@ jobconsole/
 ## Task 2: Control database
 
 **Files:** `sql.py` (DDL constants), `control/store.py`, `model.py`,
-`tests/integration/test_store.py`.
+`tests/unit/test_model.py`, `tests/integration/test_store.py`.
 
-- [ ] Schema from the design spec (clusters, runs, tasks, task_edges, events, health_samples,
+- [x] Schema from the design spec (clusters, runs, tasks, task_edges, events, health_samples,
       suggestions) as `SQL_CONTROL_DDL_*` constants in `sql.py`, applied idempotently with a
       schema-version row. Not a `schema.sql` file: the repository ignores `**/schema.sql`.
-- [ ] Store functions: create run, add tasks and edges, set desired state, claim and renew a
+- [x] Store functions: create run, add tasks and edges, set desired state, claim and renew a
       per-cluster lease (`UPDATE ... WHERE controller_lease_until < now()`), append event,
       list ready tasks (all edges succeeded, no running task shares a resource key).
-- [ ] Integration tests against local CockroachDB: two controllers race for one lease and
+- [x] Integration tests against local CockroachDB: two controllers race for one lease and
       exactly one wins; a task with an unfinished dependency is never listed as ready.
 
 ## Task 3: Metrics over SQL

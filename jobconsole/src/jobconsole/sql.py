@@ -27,3 +27,190 @@ def quote_ident(name: str) -> str:
 SQL_PAUSE_OWN_JOB = "PAUSE JOB %s"
 SQL_RESUME_OWN_JOB = "RESUME JOB %s"
 SQL_CANCEL_OWN_JOB = "CANCEL JOB %s"
+
+
+# --- Control database: schema ---------------------------------------------------------
+# The control database holds the console's own state. It is a database the operator
+# named for the console, never a customer table. Applied in order by
+# control.store.apply_schema(); every statement is idempotent.
+
+SQL_CONTROL_DDL_SCHEMA_VERSION = """
+CREATE TABLE IF NOT EXISTS schema_version (
+  singleton BOOL PRIMARY KEY DEFAULT true CHECK (singleton),
+  version INT NOT NULL
+)"""
+
+SQL_CONTROL_DDL_CLUSTERS = """
+CREATE TABLE IF NOT EXISTS clusters (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name STRING NOT NULL UNIQUE,
+  conn_secret_ref STRING NOT NULL,
+  profile JSONB NOT NULL DEFAULT '{}',
+  health_level STRING,
+  controller_lease_holder STRING,
+  controller_lease_until TIMESTAMPTZ
+)"""
+
+SQL_CONTROL_DDL_RUNS = """
+CREATE TABLE IF NOT EXISTS runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  cluster_id UUID NOT NULL REFERENCES clusters (id),
+  name STRING NOT NULL,
+  kind STRING NOT NULL,
+  policy JSONB NOT NULL DEFAULT '{}',
+  state STRING NOT NULL DEFAULT 'planned',
+  desired_state STRING,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)"""
+
+SQL_CONTROL_DDL_TASKS = """
+CREATE TABLE IF NOT EXISTS tasks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  run_id UUID NOT NULL REFERENCES runs (id),
+  kind STRING NOT NULL,
+  name STRING NOT NULL,
+  size_class STRING NOT NULL CHECK (size_class IN ('small', 'medium', 'large', 'huge')),
+  spec JSONB NOT NULL DEFAULT '{}',
+  resource_keys STRING[] NOT NULL DEFAULT ARRAY[],
+  priority INT NOT NULL DEFAULT 0,
+  state STRING NOT NULL DEFAULT 'pending',
+  desired_state STRING,
+  current_step STRING,
+  crdb_job_ids INT[] NOT NULL DEFAULT ARRAY[],
+  progress FLOAT,
+  attempts INT NOT NULL DEFAULT 0,
+  started_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ,
+  last_error STRING,
+  INDEX tasks_by_run_state (run_id, state, size_class)
+)"""
+
+SQL_CONTROL_DDL_TASK_EDGES = """
+CREATE TABLE IF NOT EXISTS task_edges (
+  task_id UUID NOT NULL REFERENCES tasks (id),
+  depends_on UUID NOT NULL REFERENCES tasks (id),
+  PRIMARY KEY (task_id, depends_on),
+  INDEX task_edges_by_dependency (depends_on)
+)"""
+
+SQL_CONTROL_DDL_EVENTS = """
+CREATE TABLE IF NOT EXISTS events (
+  id INT PRIMARY KEY DEFAULT unique_rowid(),
+  run_id UUID NOT NULL,
+  task_id UUID,
+  ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+  actor STRING NOT NULL,
+  kind STRING NOT NULL,
+  detail JSONB NOT NULL DEFAULT '{}',
+  INDEX events_by_run (run_id, ts, id)
+)"""
+
+SQL_CONTROL_DDL_HEALTH_SAMPLES = """
+CREATE TABLE IF NOT EXISTS health_samples (
+  cluster_id UUID NOT NULL,
+  ts TIMESTAMPTZ NOT NULL,
+  node_id INT NOT NULL,
+  metrics JSONB NOT NULL,
+  level STRING NOT NULL,
+  PRIMARY KEY (cluster_id, ts, node_id)
+)"""
+
+SQL_CONTROL_DDL_SUGGESTIONS = """
+CREATE TABLE IF NOT EXISTS suggestions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  run_id UUID NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  body STRING NOT NULL,
+  status STRING NOT NULL DEFAULT 'proposed'
+    CHECK (status IN ('proposed', 'accepted', 'rejected'))
+)"""
+
+SQL_CONTROL_GET_SCHEMA_VERSION = "SELECT version FROM schema_version"
+SQL_CONTROL_SET_SCHEMA_VERSION = "UPSERT INTO schema_version (singleton, version) VALUES (true, %s)"
+
+
+# --- Control database: clusters, runs, tasks ------------------------------------------
+
+SQL_CONTROL_INSERT_CLUSTER = (
+    "INSERT INTO clusters (name, conn_secret_ref) VALUES (%s, %s) RETURNING id"
+)
+SQL_CONTROL_INSERT_RUN = (
+    "INSERT INTO runs (cluster_id, name, kind, policy) VALUES (%s, %s, %s, %s) RETURNING id"
+)
+SQL_CONTROL_INSERT_TASK = """
+INSERT INTO tasks (run_id, kind, name, size_class, resource_keys, spec, priority)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
+RETURNING id"""
+
+
+SQL_CONTROL_GET_TASK = """
+SELECT id, run_id, kind, name, size_class, resource_keys, spec, priority, state,
+       desired_state, current_step, attempts
+  FROM tasks
+ WHERE id = %s"""
+
+SQL_CONTROL_SET_TASK_STATE = """
+UPDATE tasks
+   SET state = %s,
+       started_at = CASE WHEN %s = 'running' THEN COALESCE(started_at, now()) ELSE started_at END,
+       finished_at = CASE WHEN %s IN ('succeeded', 'failed', 'skipped', 'cancelled')
+                          THEN now() ELSE finished_at END
+ WHERE id = %s"""
+
+SQL_CONTROL_SET_TASK_DESIRED_STATE = "UPDATE tasks SET desired_state = %s WHERE id = %s"
+
+# A task is ready when it is pending, every task it depends on has succeeded, and no
+# task in the same run that holds a resource key (running or paused) shares one of its
+# keys. Highest priority first; the ID breaks ties so the order is stable.
+SQL_CONTROL_LIST_READY_TASKS = """
+SELECT t.id, t.run_id, t.kind, t.name, t.size_class, t.resource_keys, t.spec, t.priority, t.state,
+       t.desired_state, t.current_step, t.attempts
+  FROM tasks AS t
+ WHERE t.run_id = %s
+   AND t.state = 'pending'
+   AND NOT EXISTS (
+         SELECT 1
+           FROM task_edges AS e
+           JOIN tasks AS d ON d.id = e.depends_on
+          WHERE e.task_id = t.id AND d.state <> 'succeeded')
+   AND NOT EXISTS (
+         SELECT 1
+           FROM tasks AS h
+          WHERE h.run_id = t.run_id
+            AND h.state IN ('running', 'paused')
+            AND h.resource_keys && t.resource_keys)
+ ORDER BY t.priority DESC, t.id"""
+
+SQL_CONTROL_LIST_EDGES = """
+SELECT e.task_id, e.depends_on
+  FROM task_edges AS e
+  JOIN tasks AS t ON t.id = e.task_id
+ WHERE t.run_id = %s
+ ORDER BY e.task_id, e.depends_on"""
+
+SQL_CONTROL_INSERT_EDGE = "INSERT INTO task_edges (task_id, depends_on) VALUES (%s, %s)"
+SQL_CONTROL_TASKS_IN_RUN = "SELECT id FROM tasks WHERE run_id = %s AND id = ANY(%s)"
+
+
+# --- Control database: events and the controller lease --------------------------------
+
+SQL_CONTROL_INSERT_EVENT = """
+INSERT INTO events (run_id, task_id, actor, kind, detail) VALUES (%s, %s, %s, %s, %s)"""
+
+SQL_CONTROL_LIST_EVENTS = """
+SELECT run_id, task_id, ts, actor, kind, detail
+  FROM events
+ WHERE run_id = %s
+ ORDER BY ts, id"""
+
+# Take the lease if it is free, expired, or already ours; renewing is the same call.
+# Returns a row only when this holder now has it.
+SQL_CONTROL_CLAIM_LEASE = """
+UPDATE clusters
+   SET controller_lease_holder = %s,
+       controller_lease_until = now() + %s * INTERVAL '1 second'
+ WHERE id = %s
+   AND (controller_lease_until IS NULL
+        OR controller_lease_until <= now()
+        OR controller_lease_holder = %s)
+RETURNING controller_lease_until"""
