@@ -94,6 +94,20 @@ def _reloptions(conn, table):
     return row[0]
 
 
+def _node_memory(target, timeout=60):
+    """The smallest node memory, as preflight will record it. A node that has just
+    started publishes an all-zero row until its first metrics pass (about 10 s), so a
+    fresh CI cluster must be waited for: reading 0 would refuse every backfill."""
+    deadline = time.monotonic() + timeout
+    while True:
+        snap = target.snapshot()
+        memory = [n.total_mem_bytes or 0 for n in snap.nodes]
+        if memory and min(memory) > 0:
+            return min(memory)
+        assert time.monotonic() < deadline, "no node reported its memory"
+        time.sleep(0.5)
+
+
 class Rig:
     def __init__(self, connect, conn, table, *, policy=None, state="running"):
         self.connect = connect
@@ -115,8 +129,7 @@ class Rig:
     def make(self, holder=None, control_connect=None):
         self.pool = ThreadPoolExecutor(max_workers=4)
         target = lp.SqlTarget(self.connect)
-        snap = target.snapshot()
-        memory = min(n.total_mem_bytes for n in snap.nodes)
+        memory = _node_memory(target)
         return lp.Controller(
             control=lp.StoreControl(
                 control_connect or self.connect,
