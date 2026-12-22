@@ -109,15 +109,15 @@ jobconsole/
 
 ## Task 3: Metrics over SQL
 
-**Files:** `health/metrics.py`, `tests/unit/test_metrics.py`,
+**Files:** `health/metrics.py`, `tests/unit/test_metrics.py`, `tests/integration/test_metrics.py`,
 `tests/fixtures/kv_node_status.json`, `tests/fixtures/kv_store_status.json`.
 
-- [ ] Fixture rows with synthetic values for 3 nodes, one row 45 s stale.
-- [ ] Parse into per-node samples: CPU, rss/totalmem, query count, contended count, P99,
+- [x] Fixture rows with synthetic values for 3 nodes, one row 45 s stale.
+- [x] Parse into per-node samples: CPU, rss/totalmem, query count, contended count, P99,
       RTT; per-store: `admission.io.overload`, `storage.l0-sublevels`, `capacity.available`.
-- [ ] Rates from counter deltas between two samples; counter resets handled.
-- [ ] A row older than 30 s is reported as stale; a query timeout is reported as unavailable.
-- [ ] Integration test: real `kv_node_status` returns every key the parser needs.
+- [x] Rates from counter deltas between two samples; counter resets handled.
+- [x] A row older than 30 s is reported as stale; a query timeout is reported as unavailable.
+- [x] Integration test: real `kv_node_status` returns every key the parser needs.
 
 ## Task 4: Health rules
 

@@ -214,3 +214,39 @@ UPDATE clusters
         OR controller_lease_until <= now()
         OR controller_lease_holder = %s)
 RETURNING controller_lease_until"""
+
+
+# --- Target cluster: health metrics ---------------------------------------------------
+# Read from the metrics JSON each node publishes about every 10 seconds. Ages are
+# computed on the server so the console's own clock does not matter. Needs the
+# VIEWCLUSTERMETADATA system privilege.
+
+SQL_SET_STATEMENT_TIMEOUT = "SELECT set_config('statement_timeout', %s, false)"
+
+SQL_READ_NODE_METRICS = """
+SELECT node_id,
+       extract(epoch FROM updated_at::TIMESTAMPTZ) AS updated_epoch,
+       extract(epoch FROM now() - updated_at::TIMESTAMPTZ) AS age_seconds,
+       (metrics->>'sys.cpu.combined.percent-normalized')::FLOAT AS cpu,
+       (metrics->>'sys.rss')::FLOAT AS rss,
+       (metrics->>'sys.totalmem')::FLOAT AS total_mem,
+       (metrics->>'sql.query.count')::FLOAT AS query_count,
+       (metrics->>'sql.txn.contended.count')::FLOAT AS contended_count,
+       (metrics->>'sql.service.latency-p99')::FLOAT AS p99_ns,
+       (metrics->>'rpc.connection.avg_round_trip_latency')::FLOAT AS rtt_ns,
+       (metrics->>'liveness.livenodes')::FLOAT AS live_nodes
+  FROM crdb_internal.kv_node_status
+ ORDER BY node_id"""
+
+# kv_store_status has no timestamp of its own; a store is as fresh as its node.
+SQL_READ_STORE_METRICS = """
+SELECT s.node_id,
+       s.store_id,
+       extract(epoch FROM now() - n.updated_at::TIMESTAMPTZ) AS age_seconds,
+       (s.metrics->>'admission.io.overload')::FLOAT AS io_overload,
+       (s.metrics->>'storage.l0-sublevels')::FLOAT AS l0_sublevels,
+       s.capacity,
+       s.available
+  FROM crdb_internal.kv_store_status AS s
+  JOIN crdb_internal.kv_node_status AS n ON n.node_id = s.node_id
+ ORDER BY s.node_id, s.store_id"""

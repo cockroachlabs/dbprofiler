@@ -1,0 +1,5 @@
+[
+  {"node_id": 1, "store_id": 1, "age_seconds": 4.2, "io_overload": 0.05, "l0_sublevels": 2, "capacity": 500000000000, "available": 300000000000},
+  {"node_id": 2, "store_id": 2, "age_seconds": 3.1, "io_overload": 0.4, "l0_sublevels": 9, "capacity": 500000000000, "available": 120000000000},
+  {"node_id": 3, "store_id": 3, "age_seconds": 45.0, "io_overload": 0.0, "l0_sublevels": 0, "capacity": 500000000000, "available": 310000000000}
+]
