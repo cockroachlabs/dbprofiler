@@ -35,6 +35,28 @@ def test_node_units_are_converted(nodes):
     assert n1.rtt_seconds == pytest.approx(0.0008)
 
 
+def test_process_cpu_is_used_when_the_node_reports_it(nodes):
+    # Host CPU covers every process on the machine, so it is only a stand-in.
+    assert nodes[0].cpu_fraction == pytest.approx(0.31)
+    assert nodes[0].host_cpu_fraction == pytest.approx(0.48)
+    assert nodes[0].cpu_source == "process"
+
+
+def test_a_zero_process_cpu_falls_back_to_host_cpu():
+    # A node on macOS reports its own CPU as exactly 0 while the host's is real.
+    row = rows("kv_node_status.json")[1] | {"cpu": 0.0, "host_cpu": 0.55}
+    (node,) = metrics.parse_node_rows([row])
+    assert node.cpu_fraction == pytest.approx(0.55)
+    assert node.cpu_source == "host"
+
+
+def test_zero_on_both_stays_zero():
+    row = rows("kv_node_status.json")[1] | {"cpu": 0.0, "host_cpu": 0.0}
+    (node,) = metrics.parse_node_rows([row])
+    assert node.cpu_fraction == 0.0
+    assert node.cpu_source == "process"
+
+
 def test_a_missing_metric_is_none_not_an_error(nodes):
     n3 = nodes[2]
     assert n3.cpu_fraction is None

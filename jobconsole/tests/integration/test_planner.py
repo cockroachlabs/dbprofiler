@@ -44,3 +44,34 @@ def test_read_catalog_and_plan(connect):
     text = planner.render_plan(result)
     for name in by_index:
         assert name in text
+
+
+def test_foreign_keys_and_views_that_name_an_index_are_read(connect):
+    conn = connect()
+    p = f"plan_fk_{uuid.uuid4().hex[:8]}"
+    conn.execute(
+        f"CREATE TABLE {p} (id INT PRIMARY KEY, code INT, v INT, w INT, "
+        f"CONSTRAINT {p}_code_key UNIQUE (code), INDEX {p}_v_idx (v), INDEX {p}_w_idx (w))"
+    )
+    conn.execute(f"CREATE TABLE {p}_child (id INT PRIMARY KEY, code INT REFERENCES {p} (code))")
+    conn.execute(f"CREATE VIEW {p}_view AS SELECT v FROM {p}@{p}_v_idx")
+    conn.execute(
+        f"CREATE FUNCTION {p}_fn() RETURNS INT LANGUAGE SQL AS "
+        f"'SELECT w FROM {p}@{{FORCE_INDEX={p}_w_idx}} LIMIT 1'"
+    )
+    # A view on the table that names no index blocks nothing.
+    conn.execute(f"CREATE VIEW {p}_plain AS SELECT code FROM {p}")
+
+    result = planner.plan(planner.read_catalog(conn))
+
+    [mine] = [x for x in result.tasks if x.spec["table_name"] == p]
+    by_index = {e["index"]["name"]: e for e in mine.spec["indexes"]}
+    assert sorted(by_index) == [f"{p}_code_key"]
+    database = conn.execute("SELECT current_database()").fetchone()[0]
+    assert by_index[f"{p}_code_key"]["referenced_by"] == [
+        {"table": f"{database}.public.{p}_child", "constraint": f"{p}_child_code_fkey"}
+    ]
+    [v] = [w for w in result.warnings if f"{p}_v_idx" in w]
+    assert f"{p}_view" in v
+    [f] = [w for w in result.warnings if f"{p}_w_idx" in w]
+    assert f"{p}_fn" in f

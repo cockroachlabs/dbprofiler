@@ -80,6 +80,26 @@ describe("RunGraph", () => {
   });
 });
 
+describe("RunGraph lane labels", () => {
+  it("says how many tasks run and, apart, the lane's limit", () => {
+    const m = [0, 1, 2, 3].map((i) => task({ size_class: "medium", state: "running", started_at: at(i), est: 100 }));
+    const s = task({ size_class: "small", state: "running", started_at: at(0), est: 100 });
+    const g = layoutRunGraph([...m, s], [], run().lanes!, T0 + 50_000);
+    render(<RunGraphView graph={g} now={T0 + 50_000} onSelect={vi.fn()} />);
+    expect(screen.getByText("4 running, limit 2 of 4")).toBeTruthy();
+    expect(screen.getByText("1 running, limit 4 of 8")).toBeTruthy();
+    expect(screen.getByText("0 running, limit 1 of 1")).toBeTruthy();
+    expect(screen.queryByText(/slots/)).toBeNull();
+  });
+
+  it("adds paused tasks when there are any", () => {
+    const p = task({ size_class: "large", state: "paused", started_at: at(0), est: 100 });
+    const g = layoutRunGraph([p], [], run().lanes!, T0 + 50_000);
+    render(<RunGraphView graph={g} now={T0 + 50_000} onSelect={vi.fn()} />);
+    expect(screen.getByText("0 running, 1 paused, limit 1 of 2")).toBeTruthy();
+  });
+});
+
 describe("RunGraph index boundaries", () => {
   it("draws one bar per table with a tick between its indexes and names them", () => {
     const t = task({

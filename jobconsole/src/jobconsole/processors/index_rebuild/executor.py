@@ -13,7 +13,11 @@ Rebuilding one index is six steps, each its own function and each safe to run ag
 3. verify       the copy matches the planned definition
 4. hide_old     the original goes NOT VISIBLE, then one health window
 5. swap         <name> -> <name>__rb_old and <name>__rb -> <name>, in one transaction
-6. drop_old     DROP INDEX <name>__rb_old, or leave it hidden for a person if in use
+6. drop_old     DROP INDEX <name>__rb_old. If that is refused (a unique index declared
+                in CREATE TABLE, or one a foreign key points at), DROP INDEX ... CASCADE
+                in a transaction that commits only if every foreign key on the table
+                survived and now resolves to the copy; otherwise leave it hidden for a
+                person
 
 Every step begins by reading where the task stands from the catalog (observe()), and
 does nothing if its change already happened. What tells the phases apart is the
@@ -401,16 +405,38 @@ class IndexRebuildExecutor:
         try:
             conn.execute(sql.drop_index(self._table(spec), old))
         except psycopg.errors.DependentObjectsStillExist as e:
-            reason = (str(e).splitlines() or ["in use"])[0]
-            return StepResult(
-                done=True,
-                note=f"drop_old: {old} is still in use ({reason}); left not visible",
-                manual_action=(
-                    f"{old} on {spec['table']} is not visible and still in use ({reason}). "
-                    "Check what depends on it, then drop it by hand."
-                ),
+            refused = (str(e).splitlines() or ["in use"])[0]
+        else:
+            return StepResult(done=True, note=f"drop_old: dropped {old}")
+        # A unique index declared in CREATE TABLE, or one a foreign key points at, can
+        # only go with CASCADE. The copy is in place, so the keys can move to it.
+        with self._connect() as session:
+            outcome = drop_keeping_foreign_keys(
+                session,
+                self._table(spec),
+                old,
+                table_id=spec["table_id"],
+                index_id=spec["index"]["index_id"],
             )
-        return StepResult(done=True, note=f"drop_old: dropped {old}")
+        if outcome.dropped:
+            moved = len(outcome.moved)
+            keys = f"; {moved} foreign key{'' if moved == 1 else 's'} moved to the copy"
+            return StepResult(
+                done=True, note=f"drop_old: dropped {old}, CASCADE needed ({refused}){keys}"
+            )
+        why = (
+            f"a CASCADE would also drop {', '.join(outcome.blocked_by)}"
+            if outcome.blocked_by
+            else f"a CASCADE would lose foreign key {', '.join(outcome.lost)}"
+        )
+        return StepResult(
+            done=True,
+            note=f"drop_old: {old} is still in use ({refused}); {why}; left not visible",
+            manual_action=(
+                f"{old} on {spec['table']} is not visible and still in use ({refused}), and "
+                f"{why}, so it was not dropped. Check what depends on it, then drop it by hand."
+            ),
+        )
 
     # --- restore on stop -------------------------------------------------------------
 
@@ -450,6 +476,90 @@ class IndexRebuildExecutor:
         else:
             raise StepError(f"stats_restore: unknown original form {target!r}")
         return StepResult(done=True, note=f"restored {AUTO_STATS_OPTION} ({target})")
+
+
+@dataclass(frozen=True)
+class CascadeOutcome:
+    dropped: bool
+    moved: tuple[str, ...] = ()  # foreign keys now served by another index
+    lost: tuple[str, ...] = ()  # foreign keys the CASCADE would have dropped or stranded
+    blocked_by: tuple[str, ...] = ()  # views and functions naming the index
+
+
+def _fk_rows(session: psycopg.Connection, table_id: int) -> dict[tuple[int, str], tuple[int, str]]:
+    """(referencing table id, constraint) -> (index id it resolves to, display name)."""
+    found = {}
+    for ref_id, constraint, index_id, db, schema, name in session.execute(
+        sql.SQL_EXEC_INBOUND_FKS, (table_id,)
+    ):
+        where = ".".join(sql.display_ident(p) for p in (db, schema, name)) if name else str(ref_id)
+        found[(int(ref_id), constraint)] = (
+            int(index_id),
+            f"{where}.{sql.display_ident(constraint)}",
+        )
+    return found
+
+
+def drop_keeping_foreign_keys(
+    session: psycopg.Connection, table: sql.TableName, index: str, *, table_id: int, index_id: int
+) -> CascadeOutcome:
+    """DROP INDEX ... CASCADE, committed only if it loses nothing.
+
+    In one transaction: refuse if a view or function names the index (CASCADE would drop
+    it); list the foreign keys pointing at the table; drop with CASCADE; list them again.
+    The second read already sees the drop. Every key must still be there and must no
+    longer resolve to the dropped index, or the transaction is rolled back and nothing
+    changes. CockroachDB keeps a key and moves it to another unique index on the same
+    columns when there is one, which the rebuilt copy is.
+
+    `session` must be an autocommit connection used for nothing else, as for swap_names().
+    """
+    session.execute(sql.SQL_SWAP_SESSION_SETUP)
+    session.execute(sql.SQL_BEGIN_SERIALIZABLE)
+    try:
+        dependents = session.execute(sql.SQL_EXEC_INDEX_DEPENDENTS, (table_id, index_id)).fetchall()
+        if dependents:
+            unnamed = [r[0] for r in dependents if r[3] is None]
+            functions = {
+                r[0]: r[1:]
+                for r in (session.execute(sql.SQL_FUNCTION_NAMES) if unnamed else ())
+                if r[0] in unnamed
+            }
+            session.execute(sql.SQL_ROLLBACK)
+            named = [
+                (dep_id, *(functions.get(dep_id, (db, schema, name))))
+                if name is None
+                else (dep_id, db, schema, name)
+                for dep_id, db, schema, name in dependents
+            ]
+            return CascadeOutcome(
+                dropped=False,
+                blocked_by=tuple(
+                    ".".join(sql.display_ident(p) for p in (db, schema, name))
+                    if name
+                    else f"view or function {dep_id}"
+                    for dep_id, db, schema, name in named
+                ),
+            )
+        before = _fk_rows(session, table_id)
+        session.execute(sql.drop_index_cascade(table, index))
+        after = _fk_rows(session, table_id)
+        lost = tuple(
+            shown
+            for key, (_, shown) in before.items()
+            if key not in after or after[key][0] == index_id
+        )
+        if lost:
+            session.execute(sql.SQL_ROLLBACK)
+            return CascadeOutcome(dropped=False, lost=lost)
+        session.execute(sql.SQL_COMMIT)
+        return CascadeOutcome(
+            dropped=True,
+            moved=tuple(shown for key, (i, shown) in before.items() if i == index_id),
+        )
+    except BaseException:
+        session.execute(sql.SQL_ROLLBACK)
+        raise
 
 
 def swap_names(

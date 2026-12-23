@@ -206,7 +206,13 @@ def _absolute_findings(snap: Snapshot, policy: Thresholds) -> list[Finding]:
     for n in fresh:
         node = f"node {n.node_id}"
         for metric, label, value, hold, pause in (
-            ("cpu", "CPU", n.cpu_fraction, policy.cpu_hold, policy.cpu_pause),
+            (
+                "cpu",
+                "Host CPU" if n.cpu_source == "host" else "CPU",
+                n.cpu_fraction,
+                policy.cpu_hold,
+                policy.cpu_pause,
+            ),
             ("memory", "Memory", n.memory_fraction, policy.memory_hold, policy.memory_pause),
         ):
             if value is None:

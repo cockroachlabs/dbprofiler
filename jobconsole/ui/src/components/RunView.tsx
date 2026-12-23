@@ -49,7 +49,7 @@ export function RunView({ runId, me }: { runId: string; me: Me }) {
 
   const d = main.data;
   const graph = useMemo(
-    () => (d && d.run.lanes ? layoutRunGraph(d.tasks, d.edges, d.run.lanes, d.now, d.events) : null),
+    () => (d && d.run.lanes ? layoutRunGraph(d.tasks, d.edges, d.run.lanes, d.now, d.events, d.run.health_window_seconds) : null),
     [d],
   );
   const markers = useMemo(() => (d ? markersFrom(d.events) : []), [d]);

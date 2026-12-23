@@ -70,6 +70,28 @@ describe("layoutRunGraph", () => {
     expect(g.smallBand.running).toBe(2);
   });
 
+  it("counts each lane's running and paused tasks apart from its limit", () => {
+    // Halving a lane never stops work already running, so running can exceed the limit.
+    const m = [0, 1, 2].map((i) => task({ size_class: "medium", state: "running", started_at: at(i), est: 100 }));
+    const held = task({ size_class: "medium", state: "paused", started_at: at(3), est: 100 });
+    const done = task({ size_class: "medium", state: "succeeded", started_at: at(0), finished_at: at(1) });
+    const g = layoutRunGraph([...m, held, done], [], lanes, NOW);
+    expect(g.lanes.find((l) => l.sizeClass === "medium")).toMatchObject({ running: 3, paused: 1, current: 2, cap: 4 });
+    expect(g.lanes.find((l) => l.sizeClass === "huge")).toMatchObject({ running: 0, paused: 0 });
+  });
+
+  it("an estimate counts the task's health windows as well as its builds", () => {
+    const queued = task({ state: "pending", est: 100 });
+    queued.spec.health_windows = 2;
+    const running = task({ state: "running", started_at: at(0), est: 100 });
+    running.spec.health_windows = 1;
+    const g = layoutRunGraph([queued, running], [], lanes, T0, [], 300);
+    const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
+    expect(byId[running.id].end).toBe(T0 + 400_000);
+    // Large runs one at a time: the queued task waits for the running one.
+    expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 400_000, T0 + 1_100_000]);
+  });
+
   it("leaves out an edge between tasks in the same sub-track: left to right already says it", () => {
     const off = task({ size_class: "huge", state: "succeeded", started_at: at(0), finished_at: at(5) });
     const build = task({ size_class: "huge", state: "succeeded", started_at: at(5), finished_at: at(50) });

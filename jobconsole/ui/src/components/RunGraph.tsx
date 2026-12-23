@@ -1,5 +1,5 @@
 import { clock, duration } from "../lib/format";
-import type { Bar, RunGraph } from "../lib/runGraph";
+import type { Bar, LaneTrack, RunGraph } from "../lib/runGraph";
 
 const W = 1000;
 const GUTTER = 120;
@@ -8,6 +8,12 @@ const SLOT_H = 16;
 const LANE_GAP = 10;
 const BAND_H = 34;
 const AXIS_H = 20;
+
+// What runs in a lane, then its limit on new admissions: "4 running, limit 2 of 8".
+export function laneLoad(lane: LaneTrack): string {
+  const paused = lane.paused ? `, ${lane.paused} paused` : "";
+  return `${lane.running} running${paused}, limit ${lane.current} of ${lane.cap}`;
+}
 
 export function RunGraphView({
   graph,
@@ -82,8 +88,7 @@ export function RunGraphView({
               {lane.band ? `small: ${band.total} task${band.total === 1 ? "" : "s"}` : `${lane.sizeClass}`}
             </text>
             <text x={8} y={y0 + Math.min(h, 24) / 2 + 16} className="lane-sub">
-              {lane.band ? `${band.running} running · ` : ""}
-              {lane.current} of {lane.cap} slots
+              {laneLoad(lane)}
             </text>
           </g>
         ))}

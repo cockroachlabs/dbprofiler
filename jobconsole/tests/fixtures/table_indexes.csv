@@ -3,6 +3,7 @@ table_id,index_id,index_name,index_type,is_unique,is_inverted,is_sharded,visibil
 110,2,orders_status_idx,secondary,f,f,f,1,CREATE INDEX orders_status_idx ON public.orders (status ASC) STORING (total)
 110,3,orders_customer_id_idx,secondary,f,f,f,1,CREATE INDEX orders_customer_id_idx ON public.orders (customer_id ASC)
 110,4,orders_open_idx,secondary,f,f,f,1,CREATE INDEX orders_open_idx ON public.orders (created_at DESC) WHERE status = 'open':::STRING
+110,5,orders_placed_idx,secondary,f,f,f,1,CREATE INDEX orders_placed_idx ON public.orders (placed_at ASC)
 111,1,line_items_pkey,primary,t,f,f,1,"CREATE UNIQUE INDEX line_items_pkey ON public.line_items (order_id ASC, line ASC)"
 111,2,line_items_sku_idx,secondary,f,f,f,1,CREATE INDEX line_items_sku_idx ON public.line_items (sku ASC)
 111,3,line_items_ref_key,secondary,t,f,f,1,CREATE UNIQUE INDEX line_items_ref_key ON public.line_items (ref ASC)

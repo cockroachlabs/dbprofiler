@@ -214,8 +214,14 @@ Rebuilding one index:
    With `autocommit_before_ddl = true` (and READ COMMITTED) each rename commits on its own and
    hinted queries fail in the gap; in one transaction they see the old or the new index,
    never neither.
-6. **Drop the old index.** If something still depends on it, leave it hidden and mark it for
-   a manual drop.
+6. **Drop the old index.** A plain `DROP INDEX ... RESTRICT` first. CockroachDB refuses it
+   for a unique index declared inside `CREATE TABLE` and for any unique index a foreign key
+   points at. Then `DROP INDEX ... CASCADE` runs in one transaction that commits only if
+   every foreign key on the table, from any database, survived and now resolves to the copy,
+   and only if no view or function names the old index. The transaction already sees the
+   drop's effect, so a lost key is caught before anything commits. Otherwise it rolls back,
+   and the old index stays hidden, marked for a manual drop. A `CASCADE` never drops a
+   foreign key silently.
 
 Every step is safe to re-run.
 

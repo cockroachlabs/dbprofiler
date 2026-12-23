@@ -257,3 +257,40 @@ operator actions both share), `auth.py`, `secret_refs.py`, and control schema ve
 
 - [ ] Read-only advisor user; explains pauses, reviews the dry-run plan, answers questions,
       writes the run report; writes only to `suggestions`. Off by default.
+
+## Fixes from the first local cluster test (2026-12-23)
+
+A rebuild run on a local three-node v25.4 cluster with a realistic schema found these.
+
+- [x] Preflight asked for CREATE on sequences and views. CREATE has no effect on a sequence,
+      so preflight could never pass on a database that has one. It now checks tables and
+      materialized views only.
+- [x] Process CPU (`sys.cpu.combined.percent-normalized`) reads exactly 0 on macOS nodes. The
+      metrics read the host's CPU as well, and use it in place of a zero process reading; the
+      health reason then says "Host CPU".
+- [x] The run graph's lane label read "2 of 8 slots", which looks like slots in use. It now
+      says "4 running, limit 2 of 8", with paused tasks when there are any.
+- [x] The plan's ETA left out health windows. Each index records the windows its rebuild
+      holds (one after hiding a visible original, one more after the swap when hinted); the
+      dry run and the run graph count them at the controller's window length.
+- [x] An index named by a view or function (`t@idx`, `FORCE_INDEX`) cannot be renamed, so its
+      swap would fail. The planner leaves it out with a warning naming what names it.
+- [x] Unique indexes whose old copy a plain `DROP` refuses. The planner records the foreign
+      keys each index serves; `drop_old` falls back to a guarded `CASCADE` (see the spec's
+      step 6 and the open item below).
+
+## Open items
+
+- **Dropping the old copy of a unique index.** A plain `DROP INDEX` is refused ("in use as
+  unique constraint", 2BP01) for a unique index declared inside `CREATE TABLE` (column
+  `UNIQUE`, `CONSTRAINT ... UNIQUE` or `UNIQUE INDEX`), even with no foreign key, and for any
+  unique index a foreign key points at. One added later with `CREATE UNIQUE INDEX` or
+  `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE`, with no foreign key, drops fine. The difference
+  is a descriptor flag that only `system.descriptor` shows. Until this is settled, such a
+  rebuild left the old copy not visible as `<name>__rb_old` with a manual action. Measured
+  on v25.4.0 and v25.4.21: with the copy in place, `DROP INDEX ... CASCADE` keeps every
+  foreign key and moves it to the copy; without one, it silently drops the foreign key.
+  Built: the planner records the foreign keys each index serves, and `drop_old` falls back
+  to a `CASCADE` that commits only if every foreign key survived and moved to the copy. A
+  rebuilt copy is made by `CREATE UNIQUE INDEX`, so later a plain `DROP` of it works where
+  the original's did not. Still to confirm on Cloud Advanced (Task 14).

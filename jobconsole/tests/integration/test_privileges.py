@@ -46,7 +46,8 @@ def _admin():
 
 @pytest.fixture(scope="module")
 def target():
-    """A database with two tables, and a user holding exactly the documented privileges."""
+    """A database with two tables, a sequence and a view, and a user holding exactly
+    the documented privileges."""
     suffix = uuid.uuid4().hex[:10]
     database, user = f"jobconsole_pv_{suffix}", f"jc_ctl_{suffix}"
     with _admin() as admin:
@@ -60,6 +61,10 @@ def target():
                 f'INSERT INTO "{database}".public.{t} '
                 "SELECT i, i % 89, i % 97 FROM generate_series(1, 500) AS i"
             )
+        # Neither is rebuilt, and CREATE has no meaning on a sequence: preflight must
+        # not ask for it on either.
+        admin.execute(f'CREATE SEQUENCE "{database}".public.pv_seq')
+        admin.execute(f'CREATE VIEW "{database}".public.pv_view AS SELECT 1 AS one')
         admin.execute(f'CREATE USER "{user}"')
         for privilege in pf.SYSTEM_PRIVILEGES:
             admin.execute(f'GRANT SYSTEM {privilege} TO "{user}"')

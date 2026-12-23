@@ -31,6 +31,7 @@ from psycopg.rows import dict_row
 from jobconsole import sql
 from jobconsole.control import store
 from jobconsole.model import SIZE_CLASSES, NewTask
+from jobconsole.processors.base import HEALTH_WINDOW_SECONDS
 from jobconsole.sizing import (
     RateTable,
     SizeThresholds,
@@ -94,11 +95,24 @@ class IndexInfo:
 
 
 @dataclass(frozen=True)
+class ForeignKey:
+    """A foreign key, in any database, that a unique index of this one serves."""
+
+    table: str  # the referencing table, database.schema.name
+    constraint: str
+
+
+@dataclass(frozen=True)
 class Catalog:
     tables: dict[int, TableInfo]
     indexes: tuple[IndexInfo, ...]
     hinted: frozenset[tuple[str, str]]  # (table name, index name)
     cluster_auto_stats: bool
+    # (table_id, index_id) -> the foreign keys that index serves.
+    foreign_keys: Mapping[tuple[int, int], tuple[ForeignKey, ...]] = field(default_factory=dict)
+    # (table_id, index_id) -> views and functions that name the index, by name where
+    # known; None for one the catalog gives no name for.
+    named_by: Mapping[tuple[int, int], tuple[str | None, ...]] = field(default_factory=dict)
 
 
 def _bool(value: Any) -> bool:
@@ -133,6 +147,8 @@ def parse_catalog(
     span_stats: Iterable[Mapping[str, Any]],
     hinted_queries: Iterable[str],
     cluster_auto_stats: bool,
+    foreign_keys: Iterable[Mapping[str, Any]] = (),
+    index_dependents: Iterable[Mapping[str, Any]] = (),
 ) -> Catalog:
     table_bytes: dict[int, int] = {}
     index_bytes: dict[tuple[int, int], int] = {}
@@ -178,11 +194,27 @@ def parse_catalog(
         )
         for r in indexes
     )
+    fks: dict[tuple[int, int], list[ForeignKey]] = {}
+    for r in foreign_keys:
+        table = ".".join(
+            sql.display_ident(r[k]) for k in ("database_name", "schema_name", "table_name")
+        )
+        key = (int(r["table_id"]), int(r["index_id"]))
+        fks.setdefault(key, []).append(ForeignKey(table=table, constraint=r["constraint_name"]))
+    named: dict[tuple[int, int], list[str | None]] = {}
+    for r in index_dependents:
+        parts = [r.get(k) for k in ("database_name", "schema_name", "dependent_name")]
+        name = ".".join(sql.display_ident(p) for p in parts) if all(parts) else None
+        named.setdefault((int(r["table_id"]), int(r["index_id"])), []).append(name)
     return Catalog(
         tables=parsed_tables,
         indexes=parsed_indexes,
         hinted=frozenset(hinted_pairs(hinted_queries)),
         cluster_auto_stats=cluster_auto_stats,
+        foreign_keys={
+            k: tuple(sorted(v, key=lambda f: (f.table, f.constraint))) for k, v in fks.items()
+        },
+        named_by={k: tuple(v) for k, v in named.items()},
     )
 
 
@@ -193,6 +225,25 @@ def read_catalog(conn: psycopg.Connection) -> Catalog:
         indexes = cur.execute(sql.SQL_PLANNER_LIST_INDEXES).fetchall()
         span_stats = cur.execute(sql.SQL_PLANNER_SPAN_STATS).fetchall()
         queries = [r["query"] for r in cur.execute(sql.SQL_PLANNER_HINTED_QUERIES)]
+        foreign_keys = cur.execute(sql.SQL_PLANNER_FOREIGN_KEYS).fetchall()
+        dependents = cur.execute(sql.SQL_PLANNER_INDEX_DEPENDENTS).fetchall()
+        unnamed = [r["dependent_id"] for r in dependents if r["dependent_name"] is None]
+        functions = {
+            r["function_id"]: r
+            for r in (cur.execute(sql.SQL_FUNCTION_NAMES) if unnamed else ())
+            if r["function_id"] in unnamed
+        }
+    dependents = [
+        r
+        | {
+            "database_name": f["database_name"],
+            "schema_name": f["schema_name"],
+            "dependent_name": f["function_name"],
+        }
+        if (f := functions.get(r["dependent_id"])) and r["dependent_name"] is None
+        else r
+        for r in dependents
+    ]
     setting = conn.execute(sql.SQL_PLANNER_CLUSTER_AUTO_STATS).fetchone()[0]
     return parse_catalog(
         tables=tables,
@@ -200,6 +251,8 @@ def read_catalog(conn: psycopg.Connection) -> Catalog:
         span_stats=span_stats,
         hinted_queries=queries,
         cluster_auto_stats=_bool(setting),
+        foreign_keys=foreign_keys,
+        index_dependents=dependents,
     )
 
 
@@ -260,6 +313,7 @@ def _index_entry(
     hinted: bool,
     rates: RateTable,
     thresholds: SizeThresholds,
+    foreign_keys: Sequence[ForeignKey] = (),
 ) -> dict[str, Any]:
     definition = sql.parse_create_index(index.create_statement)
     sizing = size_index_rebuild(
@@ -279,10 +333,20 @@ def _index_entry(
             "hinted_by_app": hinted,
             "bytes": index.live_bytes or 0,
         },
+        "health_windows": health_windows(index.visibility, hinted=hinted),
+        # Foreign keys this index serves. Dropping the old index moves them to the copy.
+        "referenced_by": [{"table": f.table, "constraint": f.constraint} for f in foreign_keys],
         "copy_name": copy_name(index.name),
         "old_name": old_name(index.name),
         "sizing": sizing.to_json(),
     }
+
+
+def health_windows(visibility: float, *, hinted: bool) -> int:
+    """How many health windows the executor holds while rebuilding one index: one after
+    hiding the original (none if it was never visible, as there is nothing to hide), and
+    one more after the swap for an index the application names in hints."""
+    return (1 if visibility != 0 else 0) + (1 if hinted else 0)
 
 
 def _table_sizing(entries: Sequence[Mapping[str, Any]]) -> Sizing:
@@ -314,6 +378,7 @@ def _table_task(
         "indexes": entries,
         "auto_stats": {"turn_off": turn_off, "restore": restore if turn_off else None},
         "sizing": sizing.to_json(),
+        "health_windows": sum(e["health_windows"] for e in entries),
     }
     return NewTask(
         kind=KIND,
@@ -347,9 +412,34 @@ def plan(
                 "earlier rebuild; it is not planned. Check it and drop it by hand if unused."
             )
             continue
+        key = (table.table_id, index.index_id)
+        if catalog.named_by.get(key):
+            names = [n for n in catalog.named_by[key] if n]
+            others = len(catalog.named_by[key]) - len(names)
+            listed = names + (
+                [
+                    f"{others} other view{'' if others == 1 else 's'} or function"
+                    f"{'' if others == 1 else 's'}"
+                ]
+                if others
+                else []
+            )
+            result.warnings.append(
+                f"{sql.display_ident(index.name)} on {table.display} is not planned: it is "
+                f"named by {', '.join(listed)}, and an index cannot be renamed while a view "
+                "or function names it."
+            )
+            continue
         hinted = (table.name, index.name) in catalog.hinted
         per_table.setdefault(table.table_id, []).append(
-            _index_entry(table, index, hinted=hinted, rates=rates, thresholds=thresholds)
+            _index_entry(
+                table,
+                index,
+                hinted=hinted,
+                rates=rates,
+                thresholds=thresholds,
+                foreign_keys=catalog.foreign_keys.get(key, ()),
+            )
         )
 
     for table_id in per_table:
@@ -419,6 +509,9 @@ def _flags(entry: Mapping[str, Any]) -> list[str]:
         flags.append("hinted")
     if index["unique"]:
         flags.append("unique")
+    fks = len(entry.get("referenced_by", ()))
+    if fks:
+        flags.append(f"{fks} foreign key{'' if fks == 1 else 's'}")
     if index["partial"]:
         flags.append("partial")
     if index["inverted"]:
@@ -432,17 +525,29 @@ def _flags(entry: Mapping[str, Any]) -> list[str]:
     return flags
 
 
-def render_plan(plan: Plan) -> str:
+def _windows(count: int) -> str:
+    return f"{count} health window{'' if count == 1 else 's'}"
+
+
+def render_plan(plan: Plan, *, health_window_seconds: float = HEALTH_WINDOW_SECONDS) -> str:
     """The dry-run plan an operator approves: every table task in order, with its size
     class, work and estimated time, and under it the steps it runs: auto stats off,
-    each index with its flags, and the restore."""
+    each index with its flags, and the restore.
+
+    Estimated times count the health windows the task holds as well as its builds, each
+    window at its shortest: a window that sees hold or pause restarts and lasts longer.
+    """
+    window = int(health_window_seconds)
     indexes = sum(len(t.spec["indexes"]) for t in plan.tasks)
     total_work = sum(t.spec["sizing"]["work_bytes"] for t in plan.tasks)
-    total_seconds = sum(t.spec["sizing"]["est_seconds"] for t in plan.tasks)
+    building = sum(t.spec["sizing"]["est_seconds"] for t in plan.tasks)
+    windows = sum(t.spec.get("health_windows", 0) for t in plan.tasks)
     lines = [
         f"Index rebuild plan for {plan.database}: {indexes} indexes on "
         f"{len(plan.tasks)} tables, {human_bytes(total_work)} of work, "
-        f"about {_duration(total_seconds)} if run one at a time.",
+        f"about {_duration(building + windows * window)} if run one at a time.",
+        f"That is {_duration(building)} of building and {_windows(windows)} of "
+        f"{_duration(window)} each, longer whenever health holds or pauses the work.",
         "",
     ]
     order = ordered(plan)
@@ -452,7 +557,13 @@ def render_plan(plan: Plan) -> str:
         task = plan.tasks[i]
         spec = task.spec
         sizing = spec["sizing"]
-        head = f"{human_bytes(sizing['work_bytes'])}  ~{_duration(sizing['est_seconds'])}"
+        task_windows = spec.get("health_windows", 0)
+        head = (
+            f"{human_bytes(sizing['work_bytes'])}  "
+            f"~{_duration(sizing['est_seconds'] + task_windows * window)}"
+        )
+        if task_windows:
+            head += f" with {_windows(task_windows)}"
         if not spec["has_stats"]:
             head += "  [no statistics]"
         lines.append(f"{n:>{width}}. {task.size_class:<6}  {task.name}  {head}")

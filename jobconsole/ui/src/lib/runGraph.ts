@@ -22,6 +22,10 @@ export interface LaneTrack {
   sizeClass: SizeClass;
   slots: number;
   band: boolean;
+  // Tasks of the lane running and paused now. Halving a lane never stops work already
+  // running, so these can exceed `current`, the limit on new admissions.
+  running: number;
+  paused: number;
   current: number;
   cap: number;
 }
@@ -46,7 +50,13 @@ export interface RunGraph {
 const DEFAULT_EST_SECONDS = 60;
 const FINISHED = ["succeeded", "failed", "skipped", "cancelled"];
 
-const estMs = (t: Task) => (t.spec.sizing?.est_seconds ?? DEFAULT_EST_SECONDS) * 1000;
+// The controller's default health window, used when the run does not say.
+export const DEFAULT_HEALTH_WINDOW_SECONDS = 300;
+
+// A task's estimated length: its builds plus the health windows it holds between them,
+// each at its shortest.
+const estimate = (windowSeconds: number) => (t: Task) =>
+  ((t.spec.sizing?.est_seconds ?? DEFAULT_EST_SECONDS) + (t.spec.health_windows ?? 0) * windowSeconds) * 1000;
 
 interface Interval {
   start: number;
@@ -60,7 +70,9 @@ export function layoutRunGraph(
   lanes: Lanes,
   now: number,
   events: RunEvent[] = [],
+  windowSeconds: number = DEFAULT_HEALTH_WINDOW_SECONDS,
 ): RunGraph {
+  const estMs = estimate(windowSeconds);
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const deps = new Map<string, string[]>();
   for (const e of edges) {
@@ -150,6 +162,8 @@ export function layoutRunGraph(
       sizeClass: cls,
       slots: cls === "small" ? 1 : Math.max(1, lanes.current[cls] ?? 1, used[cls]),
       band: cls === "small",
+      running: tasks.filter((t) => t.size_class === cls && t.state === "running").length,
+      paused: tasks.filter((t) => t.size_class === cls && t.state === "paused").length,
       current: lanes.current[cls] ?? 0,
       cap: lanes.caps[cls] ?? 0,
     })),

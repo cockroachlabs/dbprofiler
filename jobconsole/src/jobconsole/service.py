@@ -545,6 +545,7 @@ class Console:
             "lanes": _lanes(self.repo.list_events(run_id)),
             # The controller runs with the default thresholds (service.build_controller).
             "thresholds": _thresholds(Thresholds()),
+            "health_window_seconds": lp.LoopPolicy().health_window_seconds,
         }
 
     def tasks(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:

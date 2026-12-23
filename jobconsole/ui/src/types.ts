@@ -48,6 +48,8 @@ export interface Run {
   cluster_name?: string;
   lanes?: Lanes;
   thresholds?: Thresholds;
+  // Seconds of continuous green a health window lasts at its shortest.
+  health_window_seconds?: number;
 }
 
 export type TaskState =
@@ -81,6 +83,8 @@ export interface TaskSpec extends Record<string, unknown> {
   sizing?: Sizing;
   indexes?: IndexEntry[];
   auto_stats?: { turn_off: boolean; restore: "reset" | "true" | "false" | null };
+  // Health windows the task holds between its steps (planner); older plans lack it.
+  health_windows?: number;
 }
 
 export interface Task {

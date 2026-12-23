@@ -474,6 +474,7 @@ SELECT node_id,
        extract(epoch FROM updated_at::TIMESTAMPTZ) AS updated_epoch,
        extract(epoch FROM now() - updated_at::TIMESTAMPTZ) AS age_seconds,
        (metrics->>'sys.cpu.combined.percent-normalized')::FLOAT AS cpu,
+       (metrics->>'sys.cpu.host.combined.percent-normalized')::FLOAT AS host_cpu,
        (metrics->>'sys.rss')::FLOAT AS rss,
        (metrics->>'sys.totalmem')::FLOAT AS total_mem,
        (metrics->>'sql.query.count')::FLOAT AS query_count,
@@ -603,6 +604,50 @@ SELECT DISTINCT metadata->>'query' AS query
    AND app_name NOT LIKE '$ internal%'
    AND strpos(metadata->>'query', '@') > 0"""
 
+# Foreign keys, from tables in any database, served by a unique index of this one: the
+# index each one resolves to now. The "" catalog reaches every database; the plain
+# crdb_internal views cover only the current one.
+SQL_PLANNER_FOREIGN_KEYS = """
+SELECT d.dependson_id AS table_id,
+       d.dependson_index_id AS index_id,
+       d.dependson_name AS constraint_name,
+       r.database_name,
+       r.schema_name,
+       r.name AS table_name
+  FROM "".crdb_internal.backward_dependencies AS d
+  JOIN crdb_internal.tables AS t
+    ON t.table_id = d.dependson_id
+   AND t.database_name = current_database()
+  JOIN "".crdb_internal.tables AS r ON r.table_id = d.descriptor_id
+ WHERE d.dependson_type = 'fk'
+ ORDER BY d.dependson_id, d.dependson_index_id, r.database_name, r.name"""
+
+# Views and functions that name an index (t@idx or a FORCE_INDEX hint), in any database.
+# Both show as type 'view'; dependedonby_index_id is 0 when no index is named. A view's
+# name is in crdb_internal.tables; a function has none there (see SQL_FUNCTION_NAMES).
+SQL_PLANNER_INDEX_DEPENDENTS = """
+SELECT d.descriptor_id AS table_id,
+       d.dependedonby_index_id AS index_id,
+       d.dependedonby_id AS dependent_id,
+       v.database_name,
+       v.schema_name,
+       v.name AS dependent_name
+  FROM "".crdb_internal.forward_dependencies AS d
+  JOIN crdb_internal.tables AS t
+    ON t.table_id = d.descriptor_id
+   AND t.database_name = current_database()
+  LEFT JOIN "".crdb_internal.tables AS v ON v.table_id = d.dependedonby_id
+ WHERE d.dependedonby_type = 'view'
+   AND d.dependedonby_index_id > 0
+ ORDER BY d.descriptor_id, d.dependedonby_index_id, d.dependedonby_id"""
+
+# Every function's name, in any database, by descriptor ID; the caller picks the ones it
+# needs. Read whole and on its own: on v25.4 a lookup by function_id in the "" catalog
+# fails, joined with "empty database name" and filtered with an internal error.
+SQL_FUNCTION_NAMES = """
+SELECT function_id, database_name, schema_name, function_name
+  FROM "".crdb_internal.create_function_statements"""
+
 SQL_PLANNER_CLUSTER_AUTO_STATS = "SHOW CLUSTER SETTING sql.stats.automatic_collection.enabled"
 
 
@@ -647,10 +692,40 @@ SELECT node_id, store_id, capacity, available
 # Statements that change the target. Identifiers are filled in only by the builder
 # functions below, which quote every one of them; nothing else formats these.
 
+# Foreign keys, from any database, pointing at one table: the referencing table, the
+# constraint, and the index of this table each resolves to. Read before and after a
+# DROP INDEX ... CASCADE in the same transaction, which already sees the drop's effect.
+SQL_EXEC_INBOUND_FKS = """
+SELECT d.descriptor_id,
+       d.dependson_name,
+       d.dependson_index_id,
+       r.database_name,
+       r.schema_name,
+       r.name
+  FROM "".crdb_internal.backward_dependencies AS d
+  LEFT JOIN "".crdb_internal.tables AS r ON r.table_id = d.descriptor_id
+ WHERE d.dependson_type = 'fk'
+   AND d.dependson_id = %s
+ ORDER BY d.descriptor_id, d.dependson_name"""
+
+# Views and functions, from any database, that name one index of a table. A CASCADE
+# would drop them, so their presence rules one out. Functions come back unnamed.
+SQL_EXEC_INDEX_DEPENDENTS = """
+SELECT d.dependedonby_id, v.database_name, v.schema_name, v.name
+  FROM "".crdb_internal.forward_dependencies AS d
+  LEFT JOIN "".crdb_internal.tables AS v ON v.table_id = d.dependedonby_id
+ WHERE d.descriptor_id = %s
+   AND d.dependedonby_type = 'view'
+   AND d.dependedonby_index_id = %s
+ ORDER BY d.dependedonby_id"""
+
 SQL_CREATE_INDEX_COPY = "CREATE {unique}{kind}INDEX {name} ON {table} {definition}"
 SQL_ALTER_INDEX_VISIBILITY = "ALTER INDEX {table}@{index} VISIBILITY {visibility}"
 SQL_RENAME_INDEX = "ALTER INDEX {table}@{index} RENAME TO {new_name}"
 SQL_DROP_INDEX = "DROP INDEX {table}@{index} RESTRICT"
+# Only ever run by executor.drop_keeping_foreign_keys(), inside a transaction that checks
+# every foreign key on the table survived it and rolls back otherwise.
+SQL_DROP_INDEX_CASCADE = "DROP INDEX {table}@{index} CASCADE"
 SQL_TABLE_AUTO_STATS_SET = (
     "ALTER TABLE {table} SET (sql_stats_automatic_collection_enabled = {value})"
 )
@@ -685,7 +760,10 @@ SQL_PREFLIGHT_SYSTEM_PRIVILEGES = (
 
 # CREATE and SELECT on every table of the current database, held directly, through a
 # role, or by public. has_table_privilege() does not know CockroachDB's CREATE on a
-# table, so the grants are read from information_schema instead.
+# table, so the grants are read from information_schema instead. Only relations that
+# can carry a secondary index count: tables and materialized views (relkind r and m).
+# Sequences and views are left out: nothing is rebuilt on them, and CREATE has no
+# effect on a sequence, so asking for it there could never be satisfied.
 SQL_PREFLIGHT_TABLE_PRIVILEGES = """
 SELECT t.table_id,
        t.schema_name,
@@ -693,6 +771,9 @@ SELECT t.table_id,
        COALESCE(bool_or(p.privilege_type IN ('CREATE', 'ALL')), false) AS can_create,
        COALESCE(bool_or(p.privilege_type IN ('SELECT', 'ALL')), false) AS can_select
   FROM crdb_internal.tables AS t
+  JOIN pg_catalog.pg_class AS c
+    ON c.oid = t.table_id::OID
+   AND c.relkind IN ('r', 'm')
   LEFT JOIN information_schema.table_privileges AS p
     ON p.table_catalog = t.database_name
    AND p.table_schema = t.schema_name
@@ -799,6 +880,10 @@ def rename_index(table: TableName, index: str, new_name: str) -> str:
 
 def drop_index(table: TableName, index: str) -> str:
     return SQL_DROP_INDEX.format(table=qualified_name(*table), index=quote_ident(index))
+
+
+def drop_index_cascade(table: TableName, index: str) -> str:
+    return SQL_DROP_INDEX_CASCADE.format(table=qualified_name(*table), index=quote_ident(index))
 
 
 def set_table_auto_stats(table: TableName, enabled: bool) -> str:

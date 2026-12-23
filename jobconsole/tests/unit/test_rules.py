@@ -249,6 +249,13 @@ def test_threshold_table(snap, rates, level, words):
         assert word in verdict.reason
 
 
+def test_a_host_cpu_stand_in_is_named_in_the_reason():
+    snap = with_node2(cpu_fraction=0.85, host_cpu_fraction=0.85, cpu_source="host")
+    verdict = assess(snap, HEALTHY_RATES)
+    assert verdict.level == "hold"
+    assert "Host CPU 85% on node 2" in verdict.reason
+
+
 def test_contention_from_a_zero_baseline_needs_more_than_noise():
     quiet = rules.Baseline(p99_seconds=0.050, qps=1000.0, contended_per_s=0.0)
     assert assess(rates={**HEALTHY_RATES, "contended_per_s": 0.5}, baseline=quiet).level == "green"

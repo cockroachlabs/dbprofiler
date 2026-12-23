@@ -88,6 +88,8 @@ class FakeCluster:
         self.fail = {}  # statement -> exception to raise once
         self.connections = 0
         self.on_ddl = None
+        self.fks = []  # foreign keys pointing at the table, as SQL_EXEC_INBOUND_FKS gives
+        self.dependents = []  # views and functions naming an index
 
     def connect(self):
         self.connections += 1
@@ -121,6 +123,8 @@ class FakeConn:
             sql.SQL_EXEC_INDEX_JOBS: c.jobs,
             sql.SQL_EXEC_TABLE_OPTIONS: [(c.options,)],
             sql.SQL_EXEC_STORE_SPACE: c.stores,
+            sql.SQL_EXEC_INBOUND_FKS: c.fks,
+            sql.SQL_EXEC_INDEX_DEPENDENTS: c.dependents,
         }
         if query in answers:
             return FakeCursor(answers[query])
@@ -507,20 +511,102 @@ def test_drop_removes_the_old_index():
     ]
 
 
-def test_drop_blocked_by_a_dependency_leaves_it_hidden_for_a_person():
-    cluster = FakeCluster(
-        [
-            PK,
-            _row(2, "orders_status_idx__rb_old", OLD_HIDDEN, 0.0),
-            _row(9, "orders_status_idx", ORIGINAL),
-        ]
+SWAPPED = [
+    PK,
+    _row(2, "orders_status_idx__rb_old", OLD_HIDDEN, 0.0),
+    _row(9, "orders_status_idx", ORIGINAL),
+]
+RESTRICT = 'DROP INDEX "shop"."public"."orders"@"orders_status_idx__rb_old" RESTRICT'
+CASCADE = 'DROP INDEX "shop"."public"."orders"@"orders_status_idx__rb_old" CASCADE'
+
+
+def _fk(index_id, name="line_items_order_fkey", table="line_items", table_id=111):
+    return (table_id, name, index_id, "shop", "public", table)
+
+
+def _refused(**kwargs):
+    """A swapped cluster whose plain DROP of the old index is refused."""
+    cluster = FakeCluster(SWAPPED, **kwargs)
+    cluster.fail[RESTRICT] = psycopg.errors.DependentObjectsStillExist(
+        "index is in use as unique constraint"
     )
-    drop = sql.drop_index(TABLE, "orders_status_idx__rb_old")
-    cluster.fail[drop] = psycopg.errors.DependentObjectsStillExist("in use as unique constraint")
+    return cluster
+
+
+def _session(cluster):
+    """The statements sent on the connection that ran the CASCADE."""
+    [number] = {n for n, s, _ in cluster.log if s == CASCADE} or {None}
+    if number is None:
+        number = max(n for n, _, _ in cluster.log)
+    return [s for n, s, _ in cluster.log if n == number]
+
+
+def test_a_refused_drop_is_retried_with_a_cascade_that_moves_every_foreign_key():
+    cluster = _refused()
+    cluster.fks = [_fk(2), _fk(2, "orders_parent_fkey", "orders", 110)]
+
+    def cascade(query):
+        if query == CASCADE:  # the foreign keys now resolve to the copy
+            cluster.fks = [_fk(9), _fk(9, "orders_parent_fkey", "orders", 110)]
+
+    cluster.on_ddl = cascade
+    result = _executor(cluster).run_step(_one(), "1:drop_old")
+    assert result.done and not result.manual_action
+    assert "2 foreign keys" in result.note
+    assert _session(cluster) == [
+        sql.SQL_SWAP_SESSION_SETUP,
+        sql.SQL_BEGIN_SERIALIZABLE,
+        sql.SQL_EXEC_INDEX_DEPENDENTS,
+        sql.SQL_EXEC_INBOUND_FKS,
+        CASCADE,
+        sql.SQL_EXEC_INBOUND_FKS,
+        sql.SQL_COMMIT,
+    ]
+
+
+def test_a_cascade_with_no_foreign_keys_drops_the_index():
+    # A unique index declared in CREATE TABLE refuses a plain DROP even with none.
+    cluster = _refused()
+    result = _executor(cluster).run_step(_one(), "1:drop_old")
+    assert result.done and not result.manual_action
+    assert CASCADE in cluster.ddl()
+    assert sql.SQL_COMMIT in _session(cluster)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        [],  # dropped
+        [_fk(2)],  # still on the old index: the drop would leave it nothing
+    ],
+    ids=["dropped", "not-moved"],
+)
+def test_a_cascade_that_would_lose_a_foreign_key_is_rolled_back(after):
+    cluster = _refused()
+    cluster.fks = [_fk(2)]
+
+    def cascade(query):
+        if query == CASCADE:
+            cluster.fks = after
+
+    cluster.on_ddl = cascade
     result = _executor(cluster).run_step(_one(), "1:drop_old")
     assert result.done
+    assert "shop.public.line_items.line_items_order_fkey" in result.manual_action
     assert "orders_status_idx__rb_old" in result.manual_action
-    assert "CASCADE" not in " ".join(cluster.ddl())
+    session = _session(cluster)
+    assert session[-1] == sql.SQL_ROLLBACK
+    assert sql.SQL_COMMIT not in session
+
+
+def test_no_cascade_while_a_view_or_function_names_the_old_index():
+    cluster = _refused()
+    cluster.dependents = [(160, "shop", "public", "status_report")]
+    result = _executor(cluster).run_step(_one(), "1:drop_old")
+    assert result.done
+    assert "shop.public.status_report" in result.manual_action
+    assert CASCADE not in cluster.ddl()
+    assert _session(cluster)[-1] == sql.SQL_ROLLBACK
 
 
 def test_drop_after_it_happened_does_nothing():

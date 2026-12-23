@@ -22,6 +22,7 @@ from jobconsole.processors.index_rebuild import planner
 from jobconsole.processors.index_rebuild.executor import (
     REBUILD_STEPS,
     IndexRebuildExecutor,
+    drop_keeping_foreign_keys,
     step_name,
     swap_names,
 )
@@ -255,20 +256,120 @@ def test_an_index_dropped_since_the_plan_stops_the_task(connect):
         IndexRebuildExecutor(connect).run_step(spec, "1:check")
 
 
-def test_a_unique_index_backing_a_constraint_is_left_for_a_person(connect):
+def _fks(conn, table):
+    """(referencing table, constraint, index id it resolves to) for each foreign key
+    that points at the table."""
+    return sorted(
+        conn.execute(
+            "SELECT r.name, d.dependson_name, d.dependson_index_id "
+            'FROM "".crdb_internal.backward_dependencies AS d '
+            'JOIN "".crdb_internal.tables AS r ON r.table_id = d.descriptor_id '
+            "WHERE d.dependson_type = 'fk' AND d.dependson_id = %s::REGCLASS::OID::INT",
+            (table,),
+        ).fetchall()
+    )
+
+
+@pytest.mark.parametrize(
+    "unique",
+    ["code INT UNIQUE", "code INT, CONSTRAINT {t}_code_key UNIQUE (code)"],
+    ids=["column", "constraint"],
+)
+def test_a_unique_index_declared_with_its_table_is_rebuilt_and_still_enforced(connect, unique):
+    # A plain DROP refuses these even with no foreign key; the guarded CASCADE drops it.
     conn = connect()
     t = f"rb_{uuid.uuid4().hex[:8]}"
-    conn.execute(
-        f"CREATE TABLE {t} (id INT PRIMARY KEY, code INT, UNIQUE INDEX {t}_code_key (code))"
-    )
+    conn.execute(f"CREATE TABLE {t} (id INT PRIMARY KEY, {unique.format(t=t)})")
     conn.execute(f"INSERT INTO {t} SELECT i, i FROM generate_series(1, 100) AS i")
     spec = _rebuild_spec(conn, t, f"{t}_code_key")
     results = _run_all(IndexRebuildExecutor(connect), spec)
-    old = _ix(spec)["old_name"]
-    assert old in results[-1].manual_action
-    found = _indexes(conn, t)
-    assert set(found) == {_ix(spec)["index"]["name"], old}
-    assert found[old][1] == 0.0  # left hidden
+    assert all(not r.manual_action for r in results), [r.manual_action for r in results]
+    _assert_rebuilt_cleanly(conn, t, spec)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        conn.execute(f"INSERT INTO {t} VALUES (1000, 1)")
+
+
+def test_foreign_keys_move_to_the_rebuilt_unique_index(connect):
+    conn = connect()
+    t = f"rb_{uuid.uuid4().hex[:8]}"
+    conn.execute(
+        f"CREATE TABLE {t} (id INT PRIMARY KEY, code INT, CONSTRAINT {t}_code_key UNIQUE (code))"
+    )
+    conn.execute(f"INSERT INTO {t} SELECT i, i FROM generate_series(1, 100) AS i")
+    conn.execute(f"CREATE TABLE {t}_child (id INT PRIMARY KEY, code INT REFERENCES {t} (code))")
+    conn.execute(f"ALTER TABLE {t} ADD COLUMN parent INT REFERENCES {t} (code)")  # self
+    spec = _rebuild_spec(conn, t, f"{t}_code_key")
+    assert sorted(f["constraint"] for f in _ix(spec)["referenced_by"]) == [
+        f"{t}_child_code_fkey",
+        f"{t}_parent_fkey",
+    ]
+    old_id = _ix(spec)["index"]["index_id"]
+    results = _run_all(IndexRebuildExecutor(connect), spec)
+    assert all(not r.manual_action for r in results), [r.manual_action for r in results]
+    assert "2 foreign keys" in results[-1].note
+    _assert_rebuilt_cleanly(conn, t, spec)
+    new_id = _indexes(conn, t)[f"{t}_code_key"][0]
+    assert _fks(conn, t) == sorted(
+        [(t, f"{t}_parent_fkey", new_id), (f"{t}_child", f"{t}_child_code_fkey", new_id)]
+    )
+    assert new_id != old_id
+    # Still enforced.
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        conn.execute(f"INSERT INTO {t}_child VALUES (1, 5000)")
+
+
+def test_the_guarded_cascade_rolls_back_when_a_foreign_key_would_be_lost(connect):
+    # No copy to take the foreign key over: a CASCADE would drop it. The guard sees it
+    # inside the transaction and rolls back, leaving index and key as they were.
+    conn = connect()
+    t = f"rb_{uuid.uuid4().hex[:8]}"
+    conn.execute(
+        f"CREATE TABLE {t} (id INT PRIMARY KEY, code INT, CONSTRAINT {t}_code_key UNIQUE (code))"
+    )
+    conn.execute(f"CREATE TABLE {t}_child (id INT PRIMARY KEY, code INT REFERENCES {t} (code))")
+    before = _fks(conn, t)
+    index_id = _indexes(conn, t)[f"{t}_code_key"][0]
+    table_id = conn.execute("SELECT %s::REGCLASS::OID::INT", (t,)).fetchone()[0]
+    database = conn.execute("SELECT current_database()").fetchone()[0]
+    with connect() as session:
+        outcome = drop_keeping_foreign_keys(
+            session, (database, "public", t), f"{t}_code_key", table_id=table_id, index_id=index_id
+        )
+    assert not outcome.dropped
+    assert outcome.lost == (f"{database}.public.{t}_child.{t}_child_code_fkey",)
+    assert f"{t}_code_key" in _indexes(conn, t)
+    assert _fks(conn, t) == before
+
+
+def test_the_guarded_cascade_refuses_while_a_function_names_the_index(connect):
+    conn = connect()
+    t = f"rb_{uuid.uuid4().hex[:8]}"
+    conn.execute(f"CREATE TABLE {t} (id INT PRIMARY KEY, code INT UNIQUE)")
+    conn.execute(
+        f"CREATE FUNCTION {t}_fn() RETURNS INT LANGUAGE SQL AS "
+        f"'SELECT code FROM {t}@{t}_code_key LIMIT 1'"
+    )
+    index_id = _indexes(conn, t)[f"{t}_code_key"][0]
+    table_id = conn.execute("SELECT %s::REGCLASS::OID::INT", (t,)).fetchone()[0]
+    database = conn.execute("SELECT current_database()").fetchone()[0]
+    with connect() as session:
+        outcome = drop_keeping_foreign_keys(
+            session, (database, "public", t), f"{t}_code_key", table_id=table_id, index_id=index_id
+        )
+    assert not outcome.dropped
+    assert outcome.blocked_by == (f"{database}.public.{t}_fn",)
+    assert f"{t}_code_key" in _indexes(conn, t)
+
+
+def test_control_an_unguarded_cascade_drops_the_foreign_key(connect):
+    conn = connect()
+    t = f"rb_{uuid.uuid4().hex[:8]}"
+    conn.execute(
+        f"CREATE TABLE {t} (id INT PRIMARY KEY, code INT, CONSTRAINT {t}_code_key UNIQUE (code))"
+    )
+    conn.execute(f"CREATE TABLE {t}_child (id INT PRIMARY KEY, code INT REFERENCES {t} (code))")
+    conn.execute(f"DROP INDEX {t}@{t}_code_key CASCADE")
+    assert _fks(conn, t) == []
 
 
 # --- the swap is atomic for hinted queries -------------------------------------------

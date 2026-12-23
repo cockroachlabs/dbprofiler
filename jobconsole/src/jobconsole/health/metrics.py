@@ -43,6 +43,11 @@ class NodeSample:
     p99_seconds: float | None
     rtt_seconds: float | None
     live_nodes: float | None
+    # The machine's CPU, every process on it counted. Used in place of the node's own
+    # when the node reports exactly 0 for itself and the host reports more: CockroachDB
+    # on macOS does that (seen on v25.4), and a blind CPU rule would never hold.
+    host_cpu_fraction: float | None = None
+    cpu_source: Literal["process", "host"] = "process"
 
     @property
     def not_reporting(self) -> bool:
@@ -74,23 +79,36 @@ class StoreSample:
         return self.available_bytes / self.capacity_bytes
 
 
+def _cpu(
+    process: float | None, host: float | None
+) -> tuple[float | None, Literal["process", "host"]]:
+    if not process and host:
+        return host, "host"
+    return process, "process"
+
+
 def parse_node_rows(rows: Iterable[Mapping[str, Any]]) -> list[NodeSample]:
-    return [
-        NodeSample(
-            node_id=int(r["node_id"]),
-            updated_epoch=float(r["updated_epoch"]),
-            age_seconds=float(r["age_seconds"]),
-            cpu_fraction=_float(r["cpu"]),
-            rss_bytes=_float(r["rss"]),
-            total_mem_bytes=_float(r["total_mem"]),
-            query_count=_float(r["query_count"]),
-            contended_count=_float(r["contended_count"]),
-            p99_seconds=_ns_to_s(r["p99_ns"]),
-            rtt_seconds=_ns_to_s(r["rtt_ns"]),
-            live_nodes=_float(r["live_nodes"]),
-        )
-        for r in rows
-    ]
+    return [_parse_node_row(r) for r in rows]
+
+
+def _parse_node_row(r: Mapping[str, Any]) -> NodeSample:
+    host = _float(r.get("host_cpu"))
+    cpu, source = _cpu(_float(r["cpu"]), host)
+    return NodeSample(
+        node_id=int(r["node_id"]),
+        updated_epoch=float(r["updated_epoch"]),
+        age_seconds=float(r["age_seconds"]),
+        cpu_fraction=cpu,
+        rss_bytes=_float(r["rss"]),
+        total_mem_bytes=_float(r["total_mem"]),
+        query_count=_float(r["query_count"]),
+        contended_count=_float(r["contended_count"]),
+        p99_seconds=_ns_to_s(r["p99_ns"]),
+        rtt_seconds=_ns_to_s(r["rtt_ns"]),
+        live_nodes=_float(r["live_nodes"]),
+        host_cpu_fraction=host,
+        cpu_source=source,
+    )
 
 
 def parse_store_rows(rows: Iterable[Mapping[str, Any]]) -> list[StoreSample]:

@@ -47,7 +47,13 @@ from jobconsole.controller.lanes import LANE_ORDER, Lanes
 from jobconsole.health import metrics
 from jobconsole.health.metrics import Snapshot
 from jobconsole.health.rules import HealthRules, Verdict
-from jobconsole.processors.base import Executor, RestoreIncomplete, StepError, StepResult
+from jobconsole.processors.base import (
+    HEALTH_WINDOW_SECONDS,
+    Executor,
+    RestoreIncomplete,
+    StepError,
+    StepResult,
+)
 from jobconsole.sizing import Sizing
 
 log = logging.getLogger(__name__)
@@ -74,7 +80,7 @@ class LoopPolicy:
     max_rechecks: int = 3
     max_pauses_per_task: int = 3
     # A step that asks for one health window waits this long at green.
-    health_window_seconds: float = 300.0
+    health_window_seconds: float = HEALTH_WINDOW_SECONDS
     # Missed control writes in a row before the loop pauses its jobs and exits.
     control_loss_ticks: int = 2
     # Unexpected errors in a row from one step before its task fails.

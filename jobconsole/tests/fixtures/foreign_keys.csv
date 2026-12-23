@@ -1,0 +1,4 @@
+table_id,index_id,constraint_name,database_name,schema_name,table_name
+112,2,orders_customer_email_fkey,shop,public,orders
+112,2,invoices_email_fkey,billing,public,invoices
+113,2,redemptions_code_fkey,shop,public,redemptions

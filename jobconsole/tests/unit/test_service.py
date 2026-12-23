@@ -356,6 +356,11 @@ def test_a_run_reports_the_hold_and_pause_lines(console, run_id):
     assert t["p99_limit_seconds"] is None and t["p99_hold_share"] == 0.80
 
 
+def test_a_run_reports_how_long_a_health_window_lasts(console, run_id):
+    # The UI's estimates count the windows a task holds; the controller's default.
+    assert console.run(VIEWER, run_id)["health_window_seconds"] == 300.0
+
+
 def _reading(jobs=(), changes=()):
     return other_jobs.Reading(list(jobs), list(changes))
 

@@ -11,6 +11,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+# How long a step that asks for a health window waits: this long of continuous green.
+# The controller's default (LoopPolicy.health_window_seconds), and what the plan's ETA
+# counts for each window.
+HEALTH_WINDOW_SECONDS = 300.0
+
 
 @dataclass(frozen=True)
 class StepResult:
