@@ -90,6 +90,67 @@ jobs:
         if: always()
         run: docker rm -f crdb
 
+  # The web UI: type check, unit tests and build, then the Playwright smoke test of the
+  # built UI against the real API and a control database seeded on a disposable,
+  # insecure, single-node CockroachDB (the same throwaway setup as the integration job).
+  ui:
+    runs-on: ubuntu-24.04
+    env:
+      JOBCONSOLE_TEST_URL: postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable
+    defaults:
+      run:
+        working-directory: jobconsole/ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: jobconsole/ui/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          npm ci
+          pip install -e ..
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Install the browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Start CockroachDB
+        run: |
+          set -euo pipefail
+          docker run -d --name crdb -p 26257:26257 cockroachdb/cockroach:v25.4.0 \
+            start-single-node --insecure
+          for _ in $(seq 60); do
+            if docker exec crdb ./cockroach sql --insecure -e "SELECT 1" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs crdb >&2
+          exit 1
+
+      - name: Smoke test
+        run: npx playwright test
+
+      - name: Stop CockroachDB
+        if: always()
+        run: docker rm -f crdb
+
   # dbprofiler's root `python -m unittest` must keep discovering only its own
   # tests. If a stray __init__.py ever pulled jobconsole/ into that run, the
   # count would change; the isolation unit test checks the cause, this checks

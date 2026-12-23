@@ -135,6 +135,8 @@ def _task(row: Sequence[Any]) -> model.Task:
         current_step=row[10],
         attempts=row[11],
         crdb_job_ids=tuple(int(j) for j in row[12]),
+        started_at=row[13],
+        finished_at=row[14],
     )
 
 

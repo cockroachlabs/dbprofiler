@@ -30,8 +30,28 @@ jobconsole plan prod --database app --name first-pass
 jobconsole approve <run-id>
 jobconsole run <run-id>
 jobconsole status <run-id>
-jobconsole serve                                # the HTTP API on 127.0.0.1:8080
+jobconsole serve --ui-dir ui/dist               # the API and the web UI on 127.0.0.1:8080
 ```
+
+## Web UI
+
+`ui/` is a React and TypeScript app built with Vite into static files that `jobconsole
+serve --ui-dir` serves beside the API. Sign in with a local user. For a run it shows:
+
+- the health strip (level and the controller's reason in one line) and the other-jobs line
+  (jobs the console did not start, read from the cluster at most every 15 seconds);
+- one overall status: index rebuilds done of total, with running, paused, failed and
+  queued counts;
+- the run graph: one track per lane, its slots as sub-tracks, tasks at their real times
+  and queued ones at their estimated start, dependency edges, the small lane as one band;
+- charts per node with hold and pause lines and markers where work was paused or resumed;
+- controls by role (hold, pause, resume, cancel; task pause, resume, cancel; open a gate;
+  approve the dry-run plan) and the event log with who, why and the metrics then.
+
+The charts read health samples (`GET /api/clusters/{id}/health`). Each sample's `metrics`
+uses these keys, all optional: `qps`, `p50_seconds`, `p99_seconds`, `cpu_fraction`,
+`memory_fraction`, `io_overload`, `disk_free_fraction`. The controller does not write
+samples yet, so on a live run the charts stay empty until it does.
 
 ## Development
 
@@ -44,3 +64,18 @@ pytest tests/unit
 ```
 
 Requires Python 3.11 or newer.
+
+The UI needs Node.js 22:
+
+```sh
+cd jobconsole/ui
+npm ci
+npm test            # unit tests (Vitest)
+npm run build       # into ui/dist
+npm run dev         # live reload, with /api proxied to a local `jobconsole serve`
+```
+
+The Playwright smoke test seeds a throwaway control database on a local CockroachDB and
+serves the built UI against it. Set `JOBCONSOLE_TEST_URL` to a disposable local cluster, as
+for the integration tests, then run `npx playwright test` (`JOBCONSOLE_PYTHON` names the
+Python that has `jobconsole` installed, if not `python3`).

@@ -51,6 +51,22 @@ def test_tasks_round_trip(conn):
     assert task.state == "pending"
 
 
+def test_tasks_carry_their_start_and_finish_times(conn):
+    _, run = _run(conn, "times")
+    [tid] = store.add_tasks(conn, run, [_task("timed")])
+    assert (store.get_task(conn, tid).started_at, store.get_task(conn, tid).finished_at) == (
+        None,
+        None,
+    )
+    store.set_task_state(conn, tid, "running")
+    started = store.get_task(conn, tid).started_at
+    assert started is not None
+    store.set_task_state(conn, tid, "succeeded")
+    [listed] = store.list_run_tasks(conn, run)
+    assert listed.started_at == started
+    assert listed.finished_at is not None and listed.finished_at >= started
+
+
 def test_a_task_waits_for_its_dependency(conn):
     _, run = _run(conn, "deps")
     a, b = store.add_tasks(conn, run, [_task("a"), _task("b")])

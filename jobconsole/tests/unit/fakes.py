@@ -30,6 +30,7 @@ class FakeRepo:
         self.events: list[model.Event] = []
         self.samples: list[model.HealthSample] = []
         self.gates: dict[uuid.UUID, model.Gate] = {}
+        self.edges: list[tuple[uuid.UUID, uuid.UUID]] = []
         self.clock = 1_000_000.0
 
     # users and sessions
@@ -122,7 +123,11 @@ class FakeRepo:
                 0,
             )
             ids.append(tid)
+        self.edges.extend((ids[t], ids[d]) for t, d in plan.edges)
         return ids
+
+    def list_edges(self, run_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        return sorted((t, d) for t, d in self.edges if self.tasks[t].run_id == run_id)
 
     def list_run_tasks(self, run_id: uuid.UUID) -> list[model.Task]:
         return [t for t in self.tasks.values() if t.run_id == run_id]

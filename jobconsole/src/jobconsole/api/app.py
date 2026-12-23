@@ -7,17 +7,22 @@ checked in the service, so a route here never decides who may do what.
 Error statuses: 400 a bad value, 401 not signed in, 403 the role does not allow it,
 404 no such thing, 409 it does not fit the current state, 422 a malformed request,
 502 the target cluster could not be reached (named by the driver's class only).
+
+Given ui_dir, the built UI (jobconsole/ui, `npm run build`) is served from / beside the
+API. Routes under /api always win over a file of the same name.
 """
 
 # No "from __future__ import annotations" here: FastAPI reads route annotations at run
 # time, and the Actor alias is local to create_app().
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from jobconsole import VERSION, model
@@ -67,7 +72,7 @@ class TaskDesiredState(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
-def create_app(console: Console) -> FastAPI:
+def create_app(console: Console, ui_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Job Console", version=VERSION)
     bearer = HTTPBearer(auto_error=False)
 
@@ -209,6 +214,14 @@ def create_app(console: Console) -> FastAPI:
         console.set_task_desired(actor, task_id, body.state, body.reason)
         return {"id": str(task_id), "desired_state": body.state}
 
+    @app.get("/api/runs/{run_id}/edges")
+    def edges(actor: Actor, run_id: UUID) -> list[dict[str, str]]:
+        return console.edges(actor, run_id)
+
+    @app.get("/api/runs/{run_id}/other-jobs")
+    def other_jobs(actor: Actor, run_id: UUID) -> dict[str, Any]:
+        return console.other_jobs(actor, run_id)
+
     @app.get("/api/runs/{run_id}/events")
     def events(actor: Actor, run_id: UUID) -> list[dict[str, Any]]:
         return console.events(actor, run_id)
@@ -223,5 +236,15 @@ def create_app(console: Console) -> FastAPI:
     def approve_gate(actor: Actor, gate_id: UUID) -> dict[str, str]:
         console.approve_gate(actor, gate_id)
         return {"id": str(gate_id), "state": "open"}
+
+    # --- the UI ------------------------------------------------------------------------
+
+    @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    def no_such_route(rest: str) -> JSONResponse:
+        # Keeps a mistyped API path a JSON 404 rather than a UI file lookup.
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+
+    if ui_dir is not None:
+        app.mount("/", StaticFiles(directory=ui_dir, html=True), name="ui")
 
     return app

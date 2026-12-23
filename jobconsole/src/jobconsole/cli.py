@@ -28,6 +28,7 @@ import getpass
 import os
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TextIO
 from uuid import UUID
 
@@ -109,9 +110,10 @@ def _parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="list runs, or show one")
     status.add_argument("run", type=UUID, nargs="?")
 
-    serve = sub.add_parser("serve", help="serve the API")
+    serve = sub.add_parser("serve", help="serve the API, and the UI with --ui-dir")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
+    serve.add_argument("--ui-dir", type=Path, help="the built UI (jobconsole/ui/dist)")
     return p
 
 
@@ -181,7 +183,8 @@ def _dispatch(
 
         from jobconsole.api.app import create_app
 
-        uvicorn.run(create_app(console_factory(url)), host=args.host, port=args.port)
+        app = create_app(console_factory(url), ui_dir=args.ui_dir)
+        uvicorn.run(app, host=args.host, port=args.port)
         return 0
     if args.command == "run":
         controller = build_controller(_connector(url), args.run)

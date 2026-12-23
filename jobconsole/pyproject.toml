@@ -42,3 +42,5 @@ select = ["E", "F", "W", "I", "B", "UP", "S"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106", "S608"]
+# The UI smoke test's seed script: synthetic users and a disposable database.
+"ui/e2e/**" = ["S101", "S105", "S106", "S608"]

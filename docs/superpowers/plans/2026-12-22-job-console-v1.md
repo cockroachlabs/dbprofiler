@@ -222,11 +222,11 @@ operator actions both share), `auth.py`, `secret_refs.py`, and control schema ve
 
 **Files:** `ui/`.
 
-- [ ] Health strip, metric charts with hold and pause lines and pause/resume markers.
-- [ ] Run graph: lane tracks, slot sub-tracks, tasks at real times, dependency edges, small
-      lane as a band, phase strip with counts.
-- [ ] Controls, gate approval, dry-run review, event log, other-jobs summary line.
-- [ ] Playwright smoke test against a seeded control database.
+- [x] Health strip, metric charts with hold and pause lines and pause/resume markers.
+- [x] Run graph: lane tracks, slot sub-tracks, tasks at real times, dependency edges, small
+      lane as a band, one overall status with counts.
+- [x] Controls, gate approval, dry-run review, event log, other-jobs summary line.
+- [x] Playwright smoke test against a seeded control database.
 
 ## Task 13: Container and release
 

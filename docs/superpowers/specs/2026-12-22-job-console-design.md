@@ -276,8 +276,10 @@ The console never changes cluster settings and never touches jobs it did not sta
   lines and markers where the console paused or resumed work.
 - **Run graph:** the swim lanes drawn as one graph over time. Each lane is a track, its slots
   are sub-tracks, tasks sit at their real times, and dependency edges cross tracks. Queued
-  tasks sit at their estimated start. The small lane draws as one band with a count. A phase
-  strip above gives done/total per phase. No node-by-node graph of thousands of tasks.
+  tasks sit at their estimated start. The small lane draws as one band with a count. One
+  overall status above gives index rebuilds done of total, with running, paused, failed and
+  queued counts. The auto-stats table settings around them are steps, not counted.
+  No node-by-node graph of thousands of tasks.
 - **Controls:** pause or resume a run, lane or task; hold versus pause; live lane caps and
   thresholds; approve gates; retry, skip or cancel; approve the dry-run plan.
 - **Event log:** every decision with who, why and the metrics at that moment.

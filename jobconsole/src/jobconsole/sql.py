@@ -308,7 +308,7 @@ RETURNING id"""
 
 SQL_CONTROL_GET_TASK = """
 SELECT id, run_id, kind, name, size_class, resource_keys, spec, priority, state,
-       desired_state, current_step, attempts, crdb_job_ids
+       desired_state, current_step, attempts, crdb_job_ids, started_at, finished_at
   FROM tasks
  WHERE id = %s"""
 
@@ -316,7 +316,7 @@ SELECT id, run_id, kind, name, size_class, resource_keys, spec, priority, state,
 # controller pauses the most recently started task of a lane first.
 SQL_CONTROL_LIST_RUN_TASKS = """
 SELECT id, run_id, kind, name, size_class, resource_keys, spec, priority, state,
-       desired_state, current_step, attempts, crdb_job_ids
+       desired_state, current_step, attempts, crdb_job_ids, started_at, finished_at
   FROM tasks
  WHERE run_id = %s
  ORDER BY started_at ASC NULLS LAST, priority DESC, id"""
@@ -347,7 +347,7 @@ SQL_CONTROL_SET_TASK_DESIRED_STATE = "UPDATE tasks SET desired_state = %s WHERE 
 # keys. Highest priority first; the ID breaks ties so the order is stable.
 SQL_CONTROL_LIST_READY_TASKS = """
 SELECT t.id, t.run_id, t.kind, t.name, t.size_class, t.resource_keys, t.spec, t.priority, t.state,
-       t.desired_state, t.current_step, t.attempts, t.crdb_job_ids
+       t.desired_state, t.current_step, t.attempts, t.crdb_job_ids, t.started_at, t.finished_at
   FROM tasks AS t
  WHERE t.run_id = %s
    AND t.state = 'pending'
@@ -507,6 +507,30 @@ SQL_TARGET_SCHEMA_CHANGES = """
 SELECT table_id, name, type, target_name, state
   FROM crdb_internal.schema_changes
  ORDER BY table_id"""
+
+# Schema changes for the other-jobs line, on live tables only. A dropped table keeps its
+# index mutations (direction DROP) in crdb_internal.schema_changes until its data is
+# garbage-collected, hours later (measured on v25.4.0), and is no one's work now.
+SQL_TARGET_OTHER_SCHEMA_CHANGES = """
+SELECT sc.table_id, sc.name
+  FROM crdb_internal.schema_changes AS sc
+  JOIN crdb_internal.tables AS t ON t.table_id = sc.table_id
+ WHERE t.drop_time IS NULL
+ ORDER BY sc.table_id"""
+
+# Running jobs that weigh on the cluster, for the UI's other-jobs line (needs VIEWJOB).
+# The description is read only for statistics jobs, where it names the table: a backup
+# job's description carries its storage URI, which can hold credentials. Schema changes
+# are named by table from SQL_TARGET_OTHER_SCHEMA_CHANGES.
+SQL_TARGET_OTHER_JOBS = """
+SELECT job_id, job_type, status,
+       CASE WHEN job_type IN ('AUTO CREATE STATS', 'AUTO CREATE PARTIAL STATS', 'CREATE STATS')
+            THEN description END
+  FROM crdb_internal.jobs
+ WHERE status = 'running'
+   AND job_type IN ('BACKUP', 'RESTORE', 'IMPORT', 'CHANGEFEED', 'ROW LEVEL TTL',
+                    'AUTO CREATE STATS', 'AUTO CREATE PARTIAL STATS', 'CREATE STATS')
+ ORDER BY job_id"""
 
 
 # --- Target cluster: index-rebuild planner --------------------------------------------

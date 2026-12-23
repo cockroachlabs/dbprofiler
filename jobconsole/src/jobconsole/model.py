@@ -97,6 +97,8 @@ class Task:
     current_step: str | None
     attempts: int
     crdb_job_ids: tuple[int, ...] = ()
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 @dataclass(frozen=True)

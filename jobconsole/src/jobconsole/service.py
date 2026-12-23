@@ -28,16 +28,20 @@ from uuid import UUID
 
 import psycopg
 
-from jobconsole import auth, model, preflight, secret_refs
+from jobconsole import auth, model, other_jobs, preflight, secret_refs
 from jobconsole.control import store
 from jobconsole.controller import loop as lp
 from jobconsole.controller.admission import AdmissionPolicy
+from jobconsole.controller.lanes import Lanes
 from jobconsole.health.rules import HealthRules, Thresholds
 from jobconsole.processors.index_rebuild import planner
 from jobconsole.processors.index_rebuild.executor import IndexRebuildExecutor
 from jobconsole.processors.index_rebuild.planner import Plan
 
 SESSION_SECONDS = 12 * 3600
+# The other-jobs line is read from the target at most this often, however many people
+# have the UI open.
+OTHER_JOBS_SECONDS = 15
 
 T = TypeVar("T")
 
@@ -91,6 +95,7 @@ class Repo(Protocol):
     def set_run_desired_state(self, run_id: UUID, state: str) -> None: ...
     def write_plan(self, run_id: UUID, plan: Plan) -> Sequence[UUID]: ...
     def list_run_tasks(self, run_id: UUID) -> list[model.Task]: ...
+    def list_edges(self, run_id: UUID) -> list[tuple[UUID, UUID]]: ...
     def get_task(self, task_id: UUID) -> model.Task: ...
     def set_task_desired_state(self, task_id: UUID, state: str) -> None: ...
     def append_event(
@@ -178,6 +183,9 @@ class StoreRepo:
     def list_run_tasks(self, run_id: UUID) -> list[model.Task]:
         return self._do(store.list_run_tasks, run_id)
 
+    def list_edges(self, run_id: UUID) -> list[tuple[UUID, UUID]]:
+        return self._do(store.list_edges, run_id)
+
     def get_task(self, task_id: UUID) -> model.Task:
         return self._do(store.get_task, task_id)
 
@@ -262,6 +270,34 @@ def _task_json(t: model.Task) -> dict[str, Any]:
         "resource_keys": list(t.resource_keys),
         "priority": t.priority,
         "spec": jsonable(t.spec),
+        "started_at": jsonable(t.started_at),
+        "finished_at": jsonable(t.finished_at),
+    }
+
+
+def _lanes(events: Sequence[model.Event]) -> dict[str, dict[str, int]]:
+    """Lane caps and current concurrency as the controller last reported them. The
+    controller keeps lanes in memory; its events say when they change, so replaying
+    them from the starting values gives the UI the same numbers."""
+    lanes = Lanes()
+    current = dict(lanes.current)
+    for e in events:
+        if e.kind == "lane_grown" and e.detail.get("lane") in current:
+            current[e.detail["lane"]] = int(e.detail["current"])
+        elif e.kind == "pause" and isinstance(e.detail.get("lanes"), dict):
+            current.update({k: int(v) for k, v in e.detail["lanes"].items() if k in current})
+    return {"caps": dict(lanes.caps), "current": current}
+
+
+def _thresholds(t: Thresholds) -> dict[str, Any]:
+    """The hold and pause lines the UI draws on its charts. Fractions, except P99."""
+    return {
+        "cpu": {"hold": t.cpu_hold, "pause": t.cpu_pause},
+        "memory": {"hold": t.memory_hold, "pause": t.memory_pause},
+        "io": {"hold": t.io_hold, "pause": t.io_pause},
+        "disk_free_floor": t.disk_free_floor,
+        "p99_limit_seconds": t.p99_limit_seconds,
+        "p99_hold_share": t.p99_hold_share,
     }
 
 
@@ -278,6 +314,7 @@ class Console:
         preflight_fn: Callable[..., preflight.Report] = _default_preflight,
         render_fn: Callable[[Plan], str] = planner.render_plan,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        other_jobs_fn: Callable[[Any], other_jobs.Reading] = other_jobs.read,
     ) -> None:
         self.repo = repo
         self._target_connect = target_connect
@@ -285,6 +322,8 @@ class Console:
         self._preflight = preflight_fn
         self._render = render_fn
         self._now = now
+        self._other_jobs_fn = other_jobs_fn
+        self._other_jobs_cache: dict[UUID, tuple[datetime, dict[str, Any]]] = {}
         # Verifying against this when the user does not exist keeps a wrong name and a
         # wrong password equally slow.
         self._dummy_hash = auth.hash_password(auth.new_token())
@@ -503,12 +542,46 @@ class Console:
             "task_counts": dict(Counter(t.state for t in tasks)),
             "health_level": cluster.health_level,
             "cluster_name": cluster.name,
+            "lanes": _lanes(self.repo.list_events(run_id)),
+            # The controller runs with the default thresholds (service.build_controller).
+            "thresholds": _thresholds(Thresholds()),
         }
 
     def tasks(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:
         self._require(actor, "view")
         self._found(self.repo.get_run_info, run_id)
         return [_task_json(t) for t in self.repo.list_run_tasks(run_id)]
+
+    def edges(self, actor: User, run_id: UUID) -> list[dict[str, str]]:
+        self._require(actor, "view")
+        self._found(self.repo.get_run_info, run_id)
+        return [{"task_id": str(t), "depends_on": str(d)} for t, d in self.repo.list_edges(run_id)]
+
+    def other_jobs(self, actor: User, run_id: UUID) -> dict[str, Any]:
+        """The jobs on the run's cluster that the console did not start, in one line.
+        Read from the target, at most every OTHER_JOBS_SECONDS per run."""
+        self._require(actor, "view")
+        run = self._found(self.repo.get_run_info, run_id)
+        now = self._now()
+        cached = self._other_jobs_cache.get(run_id)
+        if cached and (now - cached[0]).total_seconds() < OTHER_JOBS_SECONDS:
+            return cached[1]
+        cluster = self.repo.get_cluster(run.cluster_id)
+        reading = self._on_target(cluster, run.policy.get("database"), self._other_jobs_fn)
+        tasks = self.repo.list_run_tasks(run_id)
+        own_jobs = {j for t in tasks for j in t.crdb_job_ids}
+        own_tables = {
+            int(key.split(":", 1)[1])
+            for t in tasks
+            if t.state in model.HOLDING_STATES
+            for key in t.resource_keys
+            if key.startswith("table:") and key.split(":", 1)[1].isdigit()
+        }
+        result = other_jobs.summarize(
+            reading.jobs, reading.schema_changes, own_job_ids=own_jobs, own_table_ids=own_tables
+        ) | {"checked_at": now.isoformat()}
+        self._other_jobs_cache[run_id] = (now, result)
+        return result
 
     def events(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:
         self._require(actor, "view")

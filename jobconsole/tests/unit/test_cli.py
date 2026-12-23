@@ -167,3 +167,16 @@ def test_an_unreachable_target_prints_no_credential(repo, monkeypatch, planted_s
     assert "OperationalError" in err
     for secret in SECRETS:
         assert secret not in out + err
+
+
+def test_serve_hands_the_ui_directory_to_the_app(rig, monkeypatch, tmp_path):
+    import uvicorn
+    from fastapi.testclient import TestClient
+
+    (tmp_path / "index.html").write_text("JOBCONSOLE-UI")
+    served = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.update(app=app, **kw))
+    code, _, _ = rig("serve", "--ui-dir", str(tmp_path), "--port", "9000")
+    assert code == 0
+    assert served["port"] == 9000
+    assert "JOBCONSOLE-UI" in TestClient(served["app"]).get("/").text

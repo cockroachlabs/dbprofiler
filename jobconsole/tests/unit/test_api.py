@@ -10,7 +10,7 @@ import pytest
 from fakes import FakeTarget, good_report
 from fastapi.testclient import TestClient
 
-from jobconsole import model, service
+from jobconsole import model, other_jobs, service
 from jobconsole.api.app import create_app
 from jobconsole.model import NewTask
 from jobconsole.processors.index_rebuild.planner import Plan
@@ -64,6 +64,9 @@ def setup(repo, planted_secret):
         plan_fn=_plan,
         preflight_fn=lambda conn, scope=None: good_report(),
         render_fn=lambda p: "PLAN\n",
+        other_jobs_fn=lambda conn: other_jobs.Reading(
+            [other_jobs.Job(1, "BACKUP", "running", None)], []
+        ),
     )
     root = service.User("cli:test", "admin")
     for name, role in (("ada", "admin"), ("otto", "operator"), ("vera", "viewer")):
@@ -202,6 +205,13 @@ def test_the_whole_flow_as_admin_operator_and_viewer(setup):
     assert call("POST", f"/api/gates/{gid}/approve", token=otto).status_code == 409
 
     assert call("GET", f"/api/clusters/{cluster}/health", token=vera).json() == []
+    assert call("GET", f"/api/runs/{run}/edges", token=vera).json() == []
+    r = call("GET", f"/api/runs/{run}/other-jobs", token=vera)
+    assert r.json()["line"] == "Other jobs: backup running"
+    run_body = call("GET", f"/api/runs/{run}", token=vera).json()
+    assert run_body["lanes"]["current"]["small"] == 4
+    assert run_body["thresholds"]["cpu"] == {"hold": 0.8, "pause": 0.9}
+    assert {"started_at", "finished_at"} <= set(task)
 
 
 def test_unknown_ids_are_404_and_malformed_ids_422(setup):
@@ -235,6 +245,8 @@ def test_a_planted_credential_never_appears_in_a_response_or_a_log(setup, caplog
         json={"cluster_id": cluster, "name": "r2", "database": "app"},
     )
     assert r.status_code == 502
+    r = call("GET", f"/api/runs/{run}/other-jobs", token=ada)
+    assert r.status_code == 502
     # Registering the connection string itself as the ref is refused without echoing it.
     from fakes import PLANTED
 
@@ -245,3 +257,37 @@ def test_a_planted_credential_never_appears_in_a_response_or_a_log(setup, caplog
     assert target.opened  # the secret was really used
     for secret in SECRETS:
         assert secret not in everything, secret
+
+
+# --- the UI ---------------------------------------------------------------------------
+
+
+def _ui(tmp_path):
+    (tmp_path / "assets").mkdir(parents=True)
+    (tmp_path / "index.html").write_text("<!doctype html><div id=root>JOBCONSOLE-UI</div>")
+    (tmp_path / "assets" / "app.js").write_text("console.log('ui')")
+    return tmp_path
+
+
+def test_the_built_ui_is_served_beside_the_api(repo, tmp_path):
+    client = TestClient(create_app(service.Console(repo), ui_dir=_ui(tmp_path)))
+    r = client.get("/")
+    assert r.status_code == 200 and "JOBCONSOLE-UI" in r.text
+    assert client.get("/assets/app.js").text == "console.log('ui')"
+    assert client.get("/api/healthz").json() == {"ok": True}
+    r = client.get("/api/no-such-route")
+    assert r.status_code == 404 and r.json() == {"detail": "Not Found"}
+
+
+def test_the_ui_never_serves_files_outside_its_directory(repo, tmp_path):
+    ui = _ui(tmp_path / "ui")
+    (tmp_path / "secret.txt").write_text("example-password")
+    client = TestClient(create_app(service.Console(repo), ui_dir=ui))
+    for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/assets/..%2f..%2fsecret.txt"):
+        assert "example-password" not in client.get(path).text
+
+
+def test_without_a_ui_directory_only_the_api_is_served(repo):
+    client = TestClient(create_app(service.Console(repo)))
+    assert client.get("/").status_code == 404
+    assert client.get("/api/healthz").status_code == 200

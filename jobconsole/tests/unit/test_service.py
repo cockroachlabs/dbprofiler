@@ -3,13 +3,15 @@ with whose name, and what never leaves the service."""
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fakes import PLANTED, FakeTarget, bad_report, good_report
 
-from jobconsole import model, service
+from jobconsole import model, other_jobs, service
 from jobconsole.model import NewTask
 from jobconsole.processors.index_rebuild.planner import Plan
 from jobconsole.service import Conflict, Denied, User
@@ -294,3 +296,121 @@ def test_an_operator_opens_a_manual_gate_once(console, repo, run_id):
     assert repo.list_events(run_id)[-1].kind == "gate_opened"
     with pytest.raises(Conflict):
         console.approve_gate(OPERATOR, gid)
+
+
+# --- what the UI reads ----------------------------------------------------------------
+
+
+def test_tasks_carry_their_start_and_finish_times(console, repo, run_id):
+    task = repo.list_run_tasks(run_id)[0]
+    started = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    repo.tasks[task.id] = dataclasses.replace(task, state="running", started_at=started)
+    by_id = {t["id"]: t for t in console.tasks(VIEWER, run_id)}
+    assert by_id[str(task.id)]["started_at"] == started.isoformat()
+    assert by_id[str(task.id)]["finished_at"] is None
+
+
+def test_edges_are_listed_by_task_id(console, repo, run_id):
+    a, b = (t.id for t in repo.list_run_tasks(run_id))
+    repo.edges.append((b, a))
+    assert console.edges(VIEWER, run_id) == [{"task_id": str(b), "depends_on": str(a)}]
+    with pytest.raises(service.NotFound):
+        console.edges(VIEWER, uuid.uuid4())
+
+
+def test_a_run_reports_lanes_replayed_from_its_events(console, repo, run_id):
+    lanes = console.run(VIEWER, run_id)["lanes"]
+    assert lanes["caps"] == {"huge": 1, "large": 2, "medium": 4, "small": 8}
+    assert lanes["current"] == {"huge": 1, "large": 1, "medium": 2, "small": 4}
+    repo.append_event(
+        run_id, None, actor="controller", kind="lane_grown", detail={"lane": "small", "current": 5}
+    )
+    repo.append_event(
+        run_id,
+        None,
+        actor="controller",
+        kind="pause",
+        detail={
+            "reason": "r",
+            "paused": [],
+            "lanes": {"huge": 0, "large": 0, "medium": 1, "small": 2},
+        },
+    )
+    repo.append_event(
+        run_id, None, actor="controller", kind="lane_grown", detail={"lane": "medium", "current": 2}
+    )
+    assert console.run(VIEWER, run_id)["lanes"]["current"] == {
+        "huge": 0,
+        "large": 0,
+        "medium": 2,
+        "small": 2,
+    }
+
+
+def test_a_run_reports_the_hold_and_pause_lines(console, run_id):
+    t = console.run(VIEWER, run_id)["thresholds"]
+    assert t["cpu"] == {"hold": 0.80, "pause": 0.90}
+    assert t["memory"] == {"hold": 0.80, "pause": 0.90}
+    assert t["io"] == {"hold": 0.5, "pause": 1.0}
+    assert t["disk_free_floor"] == 0.20
+    assert t["p99_limit_seconds"] is None and t["p99_hold_share"] == 0.80
+
+
+def _reading(jobs=(), changes=()):
+    return other_jobs.Reading(list(jobs), list(changes))
+
+
+def test_other_jobs_leave_out_the_runs_own_jobs_and_held_tables(repo, cluster):
+    seen = []
+
+    def read(conn):
+        seen.append(conn)
+        return _reading(
+            jobs=[
+                other_jobs.Job(1, "BACKUP", "running", None),
+                other_jobs.Job(77, "CREATE STATS", "running", "x FROM app.public.t"),
+            ],
+            changes=[other_jobs.SchemaChange(1, "t"), other_jobs.SchemaChange(2, "users")],
+        )
+
+    console = _console(repo)
+    console._other_jobs_fn = read
+    console.preflight(ADMIN, cluster)
+    rid, _ = console.create_run(ADMIN, cluster, name="r1", database="app")
+    task = repo.list_run_tasks(rid)[0]
+    repo.tasks[task.id] = dataclasses.replace(task, state="running", crdb_job_ids=(77,))
+    result = console.other_jobs(VIEWER, rid)
+    assert result["line"] == "Other jobs: backup running · schema change on users"
+    assert len(seen) == 1
+
+
+def test_other_jobs_are_read_at_most_every_15_seconds(repo, cluster):
+    calls = []
+    clock = [datetime(2026, 12, 22, 12, 0, tzinfo=UTC)]
+    console = service.Console(
+        repo,
+        target_connect=FakeTarget(),
+        plan_fn=_plan,
+        preflight_fn=lambda conn, scope=None: good_report(),
+        render_fn=lambda p: "",
+        now=lambda: clock[0],
+        other_jobs_fn=lambda conn: calls.append(1) or _reading(),
+    )
+    console.preflight(ADMIN, cluster)
+    rid, _ = console.create_run(ADMIN, cluster, name="r1", database="app")
+    console.other_jobs(VIEWER, rid)
+    console.other_jobs(VIEWER, rid)
+    assert len(calls) == 1
+    clock[0] += timedelta(seconds=16)
+    console.other_jobs(VIEWER, rid)
+    assert len(calls) == 2
+
+
+def test_other_jobs_on_an_unreachable_target_name_only_the_driver_class(repo, cluster, caplog):
+    console = _console(repo, target=FakeTarget(fail=True))
+    rid = repo.create_run(cluster, name="r1", kind="index_rebuild", policy={"database": "app"})
+    with caplog.at_level(logging.DEBUG), pytest.raises(service.TargetUnavailable) as e:
+        console.other_jobs(VIEWER, rid)
+    assert "OperationalError" in str(e.value)
+    for text in (str(e.value), caplog.text):
+        assert PLANTED not in text and "example-password" not in text
