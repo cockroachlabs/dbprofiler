@@ -50,7 +50,7 @@ def _table(conn, indexes=("v", "w"), rows=1000, options=""):
 
 
 def _plan_for(conn, table, thresholds=TINY):
-    """The planner covers the whole database; keep only this table's tasks and edges."""
+    """The planner covers the whole database; keep only this table's task."""
     full = planner.plan(planner.read_catalog(conn), thresholds=thresholds)
     keep = [i for i, t in enumerate(full.tasks) if t.spec["table_name"] == table]
     where = {old: new for new, old in enumerate(keep)}
@@ -166,33 +166,52 @@ def test_a_table_is_rebuilt_end_to_end(connect, conn):
 
     tasks = rig.tasks()
     assert {x.state for x in tasks.values()} == {"succeeded"}
-    assert len(tasks) == 4  # statistics off, two rebuilds, restore
+    [task] = tasks.values()  # one task for the table: auto stats off, two rebuilds, restore
     after = _indexes(conn, t)
     assert sorted(after) == sorted(before)  # no __rb or __rb_old left behind
     for name, (index_id, visibility) in after.items():
         assert index_id != before[name][0], f"{name} was not rebuilt"
         assert visibility == 1.0
     assert _reloptions(conn, t) == ""  # the statistics setting is back as it was
-    rebuilds = [x for x in tasks.values() if x.spec["action"] == "rebuild_index"]
-    assert all(len(x.crdb_job_ids) == 1 for x in rebuilds)
-    # The two rebuilds share table:<id>, so the second was admitted after the first ended.
-    events = store.list_events(conn, rig.run_id)
-    order = [(e.kind, e.task_id) for e in events if e.kind in ("admitted", "succeeded")]
-    a, b = (x.id for x in rebuilds)
-    first, second = (
-        (a, b) if order.index(("admitted", a)) < order.index(("admitted", b)) else (b, a)
-    )
-    assert order.index(("succeeded", first)) < order.index(("admitted", second))
+    assert len(task.crdb_job_ids) == 2  # one build job per index
+    # The steps ran in order: auto stats off, every step of one index, then the next.
+    steps = [
+        e.detail["step"]
+        for e in store.list_events(conn, rig.run_id)
+        if e.kind == "step" and e.detail["done"]
+    ]
+    assert steps == list(IndexRebuildExecutor(connect).steps(task.spec))
     assert rig.kinds()[-1] == "run_finished"
+
+
+def test_an_index_that_fails_stops_its_table_and_puts_auto_stats_back(connect, conn):
+    t = _table(connect())
+    rig = Rig(connect, conn, t)
+    [task] = rig.tasks().values()
+    first, second = (e["index"]["name"] for e in task.spec["indexes"])
+    before = _indexes(conn, t)
+    conn.execute(f"DROP INDEX {t}@{second}")  # changed since the plan
+    rig.tick_until(lambda: store.get_run(conn, rig.run_id)[0] == "finished")
+    rig.drain()
+    failed = store.get_task(conn, task.id)
+    assert failed.state == "failed"
+    assert failed.current_step == "2:check"
+    assert _reloptions(conn, t) == ""  # put back when the task failed, not left off
+    after = _indexes(conn, t)
+    assert set(after) == {first}
+    assert after[first][0] != before[first][0]  # the first index was still rebuilt
+    kinds = rig.kinds()
+    assert kinds.index("failed") < kinds.index("restored")
 
 
 def test_a_restarted_controller_finishes_the_run(connect, conn):
     t = _table(connect())
     before = _indexes(conn, t)
     rig = Rig(connect, conn, t)
+    # Stop part way through the table: the first index done, the second under way.
     rig.tick_until(
         lambda: any(
-            x.current_step in ("swap", "drop_old") and x.state == "running"
+            (x.current_step or "").startswith("2:") and x.state == "running"
             for x in rig.tasks().values()
         )
     )
@@ -216,11 +235,13 @@ def test_stop_restores_the_hidden_original_and_the_statistics_setting(connect, c
     policy = lp.LoopPolicy(interval_seconds=0.2, health_window_seconds=3600)
     rig = Rig(connect, conn, t, policy=policy)
     rig.tick_until(
-        lambda: any(x.current_step == "swap" and x.state == "running" for x in rig.tasks().values())
+        lambda: any(
+            x.current_step == "1:swap" and x.state == "running" for x in rig.tasks().values()
+        )
     )
     rig.drain()
-    [held] = [x for x in rig.tasks().values() if x.current_step == "swap"]
-    name = held.spec["index"]["name"]
+    [held] = rig.tasks().values()
+    name = held.spec["indexes"][0]["index"]["name"]
     # The state a stop must undo: original not visible, statistics off.
     assert _indexes(conn, t)[name][1] == 0.0
     assert _reloptions(conn, t) == "sql_stats_automatic_collection_enabled=false"
@@ -241,8 +262,9 @@ def test_a_table_with_statistics_already_off_is_rebuilt_and_left_off(connect, co
     off = "sql_stats_automatic_collection_enabled=false"
     before = _indexes(conn, t)
     rig = Rig(connect, conn, t)
-    # No graph: the planner leaves a setting the operator chose alone.
-    assert sorted(x.spec["action"] for x in rig.tasks().values()) == ["rebuild_index"] * 2
+    # The planner leaves a setting the operator chose alone.
+    [task] = rig.tasks().values()
+    assert task.spec["auto_stats"] == {"turn_off": False, "restore": None}
     # Checked after every tick, not only at the end: no step of the executor may turn
     # automatic statistics back on, even for a moment.
     seen = set()
@@ -268,7 +290,9 @@ def test_a_stop_leaves_statistics_that_were_already_off_alone(connect, conn):
 
     def at_swap():
         seen.add(_reloptions(conn, t))
-        return any(x.current_step == "swap" and x.state == "running" for x in rig.tasks().values())
+        return any(
+            x.current_step == "1:swap" and x.state == "running" for x in rig.tasks().values()
+        )
 
     rig.tick_until(at_swap)
     rig.drain()

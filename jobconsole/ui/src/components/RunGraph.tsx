@@ -50,8 +50,10 @@ export function RunGraphView({
   });
 
   const ticks = Array.from({ length: 5 }, (_, i) => t0 + ((t1 - t0) * i) / 4);
+  const indexList = (b: Bar) =>
+    b.segments.length > 1 ? `; indexes: ${b.segments.map((s) => `${s.name} ${s.state.replace("_", " ")}`).join(", ")}` : "";
   const label = (b: Bar) =>
-    `${b.task.name}, ${b.task.state}${b.estimated ? ", estimated" : ""}, ${clock(b.start)} to ${clock(b.end)} (${duration((b.end - b.start) / 1000)})`;
+    `${b.task.name}, ${b.task.state}${b.estimated ? ", estimated" : ""}, ${clock(b.start)} to ${clock(b.end)} (${duration((b.end - b.start) / 1000)})${indexList(b)}`;
 
   return (
     <figure className="run-graph">
@@ -121,6 +123,39 @@ export function RunGraphView({
             <title>{label(b)}</title>
           </rect>
         ))}
+        {graph.bars.map((b) => {
+          // Inside a table's bar: the indexes it has finished, shaded while the table
+          // is still under way, and a tick at each boundary between two indexes.
+          const y = laneTop[b.lane] + b.slot * SLOT_H + 2;
+          const open = ["running", "paused", "failed"].includes(b.task.state);
+          return (
+            <g key={`segments-${b.task.id}`} className="segments" aria-hidden="true">
+              {open &&
+                b.segments
+                  .filter((s) => s.state === "done" && s.end > s.start)
+                  .map((s) => (
+                    <rect
+                      key={`done-${s.name}`}
+                      className="index-done"
+                      x={x(s.start)}
+                      y={y}
+                      width={Math.max(1, x(s.end) - x(s.start))}
+                      height={SLOT_H - 4}
+                    />
+                  ))}
+              {b.segments.slice(1).map((s) => (
+                <line
+                  key={`tick-${s.name}`}
+                  className="index-boundary"
+                  x1={x(s.start)}
+                  x2={x(s.start)}
+                  y1={y + 2}
+                  y2={y + SLOT_H - 6}
+                />
+              ))}
+            </g>
+          );
+        })}
         <line className="now" x1={x(now)} x2={x(now)} y1={AXIS_H - 4} y2={height - LANE_GAP} />
       </svg>
       <ul className="legend">
@@ -138,6 +173,9 @@ export function RunGraphView({
         </li>
         <li>
           <span className="swatch estimated" /> queued, at estimated start
+        </li>
+        <li>
+          <span className="swatch boundary-swatch" /> one bar per table, a tick between its indexes
         </li>
         <li>
           <span className="swatch now-swatch" /> now

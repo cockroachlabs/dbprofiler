@@ -144,13 +144,15 @@ jobconsole/
 **Files:** `processors/index_rebuild/planner.py`, `tests/unit/test_planner.py`,
 `tests/fixtures/table_indexes.csv`, `tests/fixtures/span_stats.csv`.
 
-- [x] From fixtures, produce one task per secondary index with impact JSON and
-      `resource_keys = ["table:<id>"]`; primary keys are skipped.
+- [x] From fixtures, produce one task per table covering its secondary indexes, largest
+      first, with impact JSON and `resource_keys = ["table:<id>"]`; primary keys are skipped.
+      (Reworked from one task per index on 2026-12-23.)
 - [x] Table bytes from span stats; row counts from statistics only when present.
 - [x] Hinted indexes flagged from a statement-statistics fixture.
-- [x] Large or huge tables with two or more indexes get the statistics graph (off, rebuilds,
-      restore), unless automatic statistics are already off for the table or the cluster.
-      The restore task records the exact original form (`RESET` or explicit value).
+- [x] Large or huge tables with two or more indexes turn automatic statistics off first and
+      restore them last, as steps of their table task, unless automatic statistics are
+      already off for the table or the cluster. The task records the exact original form
+      (`RESET` or explicit value).
 - [x] Dry-run plan output: every task in order with size, flags and ETA.
 
 ## Task 7: Index-rebuild executor
@@ -167,8 +169,12 @@ jobconsole/
       `autocommit_before_ddl = true` shows errors, proving the test can fail.
 - [x] Integration test: kill the executor after each step in turn; a re-run finishes with no
       leftover `__rb` or `__rb_old` index and the original definition intact.
-- [x] Integration test: statistics graph turns collection off, the rebuild triggers no refresh,
-      and the restore puts back the original form.
+- [x] Integration test: a table task turns collection off, its rebuilds trigger no refresh,
+      and the restore puts back the original form; a table with it already off is never
+      turned on.
+- [x] Table task steps `stats_off`, `<n>:<step>` per index, `stats_restore`; a re-run after a
+      crash skips indexes already rebuilt; restore unhides every original and carries on past
+      a failure, naming what is left.
 
 ## Task 8: Lanes and admission
 
@@ -192,6 +198,9 @@ jobconsole/
       build paused 3 times stops the run.
 - [x] Stop: pause own jobs, restore table settings, make hidden old indexes visible, alert.
 - [x] Loss of the control database for two intervals pauses own jobs and exits.
+- [x] Table tasks: the lane slot is kept through windows between a table's builds and given
+      back after its last build; each build's job is recorded while it blocks; a failed table
+      task is restored at once, with `restored` / `restore_failed` events.
 - [x] Unit tests drive the loop with a fake clock, fake metrics and a fake executor.
 
 ## Task 10: Preflight
@@ -223,8 +232,9 @@ operator actions both share), `auth.py`, `secret_refs.py`, and control schema ve
 **Files:** `ui/`.
 
 - [x] Health strip, metric charts with hold and pause lines and pause/resume markers.
-- [x] Run graph: lane tracks, slot sub-tracks, tasks at real times, dependency edges, small
-      lane as a band, one overall status with counts.
+- [x] Run graph: lane tracks, slot sub-tracks, one bar per table task at real times with
+      index boundaries, dependency edges, small lane as a band, one overall status with
+      index counts, a warning for tables left with auto stats off.
 - [x] Controls, gate approval, dry-run review, event log, other-jobs summary line.
 - [x] Playwright smoke test against a seeded control database.
 

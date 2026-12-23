@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { layoutRunGraph } from "./runGraph";
-import { T0, at, run, task } from "./testdata";
+import { T0, at, event, run, task } from "./testdata";
 
 const lanes = run().lanes!;
 const NOW = T0 + 1000 * 1000;
@@ -71,7 +71,7 @@ describe("layoutRunGraph", () => {
   });
 
   it("leaves out an edge between tasks in the same sub-track: left to right already says it", () => {
-    const off = task({ size_class: "huge", action: "stats_off", state: "succeeded", started_at: at(0), finished_at: at(5) });
+    const off = task({ size_class: "huge", state: "succeeded", started_at: at(0), finished_at: at(5) });
     const build = task({ size_class: "huge", state: "succeeded", started_at: at(5), finished_at: at(50) });
     const other = task({ size_class: "large", state: "running", started_at: at(60), est: 100 });
     const edges = [
@@ -99,6 +99,16 @@ describe("layoutRunGraph", () => {
       ["small", 1],
     ]);
     expect([g.t0, g.t1]).toEqual([T0, T0 + 50_000]);
+  });
+
+  it("cuts each table's bar at its index boundaries, from the step events", () => {
+    const t = task({ indexes: ["a", "b"], state: "running", current_step: "2:create_copy", started_at: at(0), est: 400 });
+    const events = [event("step", 300, { step: "1:drop_old", done: true }, { task_id: t.id })];
+    const g = layoutRunGraph([t], [], lanes, T0 + 350_000, events);
+    expect(g.bars[0].segments.map((s) => [s.name, s.state, s.start, s.end])).toEqual([
+      ["a", "done", T0, T0 + 300_000],
+      ["b", "running", T0 + 300_000, T0 + 400_000],
+    ]);
   });
 
   it("finished tasks that never ran (skipped or cancelled before start) are left out", () => {

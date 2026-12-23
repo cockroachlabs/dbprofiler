@@ -30,7 +30,6 @@ def _spec(**index):
     base.update(index)
     return {
         "kind": "index_rebuild",
-        "action": "rebuild_index",
         "database": "shop",
         "schema": "public",
         "table_name": "orders",
@@ -40,6 +39,25 @@ def _spec(**index):
         "copy_name": base["name"] + "__rb",
         "old_name": base["name"] + "__rb_old",
     }
+
+
+def _task(*views, turn_off=False, restore=None):
+    """A table task holding the given per-index views, in order."""
+    first = views[0]
+    table = {k: v for k, v in first.items() if k not in ("index", "copy_name", "old_name")}
+    return table | {
+        "action": "rebuild_table",
+        "indexes": [
+            {"index": v["index"], "copy_name": v["copy_name"], "old_name": v["old_name"]}
+            for v in views
+        ],
+        "auto_stats": {"turn_off": turn_off, "restore": restore if turn_off else None},
+    }
+
+
+def _one(**index):
+    """A table task that rebuilds one index."""
+    return _task(_spec(**index))
 
 
 class FakeCursor:
@@ -238,7 +256,7 @@ def test_an_index_renamed_outside_the_console_is_an_error():
 
 def test_check_passes_on_an_untouched_index():
     cluster = FakeCluster([PK, _row(2, "orders_status_idx", ORIGINAL)])
-    result = _executor(cluster).run_step(_spec(), "check")
+    result = _executor(cluster).run_step(_one(), "1:check")
     assert result.done
     assert cluster.ddl() == []
 
@@ -247,7 +265,7 @@ def test_check_refuses_a_definition_that_changed_since_the_plan():
     changed = "CREATE INDEX orders_status_idx ON public.orders (status DESC)"
     cluster = FakeCluster([PK, _row(2, "orders_status_idx", changed)])
     with pytest.raises(StepError, match="definition"):
-        _executor(cluster).run_step(_spec(), "check")
+        _executor(cluster).run_step(_one(), "1:check")
 
 
 def test_check_waits_for_another_schema_change_on_the_table():
@@ -255,7 +273,7 @@ def test_check_waits_for_another_schema_change_on_the_table():
         [PK, _row(2, "orders_status_idx", ORIGINAL)],
         changes=[("COLUMN", "new_col", "WRITE_ONLY", "ADD")],
     )
-    result = _executor(cluster).run_step(_spec(), "check")
+    result = _executor(cluster).run_step(_one(), "1:check")
     assert not result.done
     assert "new_col" in result.note
 
@@ -265,7 +283,7 @@ def test_check_waits_while_a_store_is_under_the_disk_floor():
         [PK, _row(2, "orders_status_idx", ORIGINAL)],
         stores=[(1, 1, 1000, 500), (2, 2, 1000, 150)],
     )
-    result = _executor(cluster, disk_free_floor=0.20).run_step(_spec(), "check")
+    result = _executor(cluster, disk_free_floor=0.20).run_step(_one(), "1:check")
     assert not result.done
     assert "store 2" in result.note
 
@@ -273,7 +291,7 @@ def test_check_waits_while_a_store_is_under_the_disk_floor():
 def test_check_refuses_the_wrong_database():
     cluster = FakeCluster([PK, _row(2, "orders_status_idx", ORIGINAL)], database="other")
     with pytest.raises(StepError, match="database"):
-        _executor(cluster).run_step(_spec(), "check")
+        _executor(cluster).run_step(_one(), "1:check")
 
 
 def test_check_after_the_copy_exists_is_already_done():
@@ -281,7 +299,7 @@ def test_check_after_the_copy_exists_is_already_done():
         [PK, _row(2, "orders_status_idx", ORIGINAL), _row(9, "orders_status_idx__rb", COPY)],
         changes=[("COLUMN", "new_col", "WRITE_ONLY", "ADD")],
     )
-    assert _executor(cluster).run_step(_spec(), "check").done
+    assert _executor(cluster).run_step(_one(), "1:check").done
 
 
 # --- step 2: create the copy ---------------------------------------------------------
@@ -298,7 +316,7 @@ def test_create_issues_one_copy_and_reports_its_job():
             )
         ],
     )
-    result = _executor(cluster).run_step(_spec(), "create_copy")
+    result = _executor(cluster).run_step(_one(), "1:create_copy")
     assert cluster.ddl() == [
         'CREATE INDEX "orders_status_idx__rb" ON "shop"."public"."orders" '
         "(status ASC) STORING (total)"
@@ -315,7 +333,7 @@ def test_create_while_the_copy_is_building_waits_on_its_job():
             (77, "CREATE INDEX orders_status_idx__rb ON shop.public.orders (status ASC)", "paused")
         ],
     )
-    result = _executor(cluster).run_step(_spec(), "create_copy")
+    result = _executor(cluster).run_step(_one(), "1:create_copy")
     assert cluster.ddl() == []
     assert not result.done
     assert result.job_ids == (77,)
@@ -329,14 +347,14 @@ def test_jobs_on_a_same_named_index_of_another_table_are_not_ours():
             (5, "CREATE INDEX orders_status_idx__rb ON shop.public.archive (status ASC)", "running")
         ],
     )
-    assert _executor(cluster).running_jobs(_spec()) == ()
+    assert _executor(cluster).running_jobs(_one()) == ()
 
 
 def test_create_after_the_copy_exists_does_nothing():
     cluster = FakeCluster(
         [PK, _row(2, "orders_status_idx", ORIGINAL), _row(9, "orders_status_idx__rb", COPY)]
     )
-    assert _executor(cluster).run_step(_spec(), "create_copy").done
+    assert _executor(cluster).run_step(_one(), "1:create_copy").done
     assert cluster.ddl() == []
 
 
@@ -347,7 +365,7 @@ def test_verify_accepts_a_matching_copy():
     cluster = FakeCluster(
         [PK, _row(2, "orders_status_idx", ORIGINAL), _row(9, "orders_status_idx__rb", COPY)]
     )
-    assert _executor(cluster).run_step(_spec(), "verify").done
+    assert _executor(cluster).run_step(_one(), "1:verify").done
 
 
 def test_verify_refuses_a_copy_that_differs():
@@ -356,7 +374,7 @@ def test_verify_refuses_a_copy_that_differs():
         [PK, _row(2, "orders_status_idx", ORIGINAL), _row(9, "orders_status_idx__rb", wrong)]
     )
     with pytest.raises(StepError, match="differs"):
-        _executor(cluster).run_step(_spec(), "verify")
+        _executor(cluster).run_step(_one(), "1:verify")
 
 
 def test_verify_waits_while_the_copy_builds():
@@ -364,13 +382,13 @@ def test_verify_waits_while_the_copy_builds():
         [PK, _row(2, "orders_status_idx", ORIGINAL)],
         changes=[("INDEX", "orders_status_idx__rb", "BACKFILLING", "ADD")],
     )
-    assert not _executor(cluster).run_step(_spec(), "verify").done
+    assert not _executor(cluster).run_step(_one(), "1:verify").done
 
 
 def test_verify_without_a_copy_is_an_error():
     cluster = FakeCluster([PK, _row(2, "orders_status_idx", ORIGINAL)])
     with pytest.raises(StepError, match="copy"):
-        _executor(cluster).run_step(_spec(), "verify")
+        _executor(cluster).run_step(_one(), "1:verify")
 
 
 # --- step 4: hide the old index ------------------------------------------------------
@@ -380,7 +398,7 @@ def test_hide_sets_the_old_index_not_visible_and_holds_one_window():
     cluster = FakeCluster(
         [PK, _row(2, "orders_status_idx", ORIGINAL), _row(9, "orders_status_idx__rb", COPY)]
     )
-    result = _executor(cluster).run_step(_spec(), "hide_old")
+    result = _executor(cluster).run_step(_one(), "1:hide_old")
     assert cluster.ddl() == [
         'ALTER INDEX "shop"."public"."orders"@"orders_status_idx" VISIBILITY 0.00'
     ]
@@ -396,8 +414,8 @@ def test_hide_is_skipped_for_an_index_that_was_never_visible():
             _row(9, "orders_status_idx__rb", hidden_copy, 0.0),
         ]
     )
-    spec = _spec(create_statement=HIDDEN, visibility=0.0)
-    result = _executor(cluster).run_step(spec, "hide_old")
+    spec = _one(create_statement=HIDDEN, visibility=0.0)
+    result = _executor(cluster).run_step(spec, "1:hide_old")
     assert result.done and not result.hold_for_health_window
     assert cluster.ddl() == []
 
@@ -406,7 +424,7 @@ def test_hide_again_after_a_crash_changes_nothing_but_still_holds():
     cluster = FakeCluster(
         [PK, _row(2, "orders_status_idx", HIDDEN, 0.0), _row(9, "orders_status_idx__rb", COPY)]
     )
-    result = _executor(cluster).run_step(_spec(), "hide_old")
+    result = _executor(cluster).run_step(_one(), "1:hide_old")
     assert cluster.ddl() == []
     assert result.done and result.hold_for_health_window
 
@@ -418,7 +436,7 @@ def test_swap_renames_both_in_one_serializable_transaction_in_its_own_session():
     cluster = FakeCluster(
         [PK, _row(2, "orders_status_idx", HIDDEN, 0.0), _row(9, "orders_status_idx__rb", COPY)]
     )
-    _executor(cluster).run_step(_spec(), "swap")
+    _executor(cluster).run_step(_one(), "1:swap")
     swap_conn = next(n for n, s, _ in cluster.log if s == sql.SQL_SWAP_SESSION_SETUP)
     statements = [s for n, s, _ in cluster.log if n == swap_conn]
     tail = statements[statements.index(sql.SQL_SWAP_SESSION_SETUP) :]
@@ -443,7 +461,7 @@ def test_swap_retries_a_serialization_failure_after_rolling_back():
         [PK, _row(2, "orders_status_idx", HIDDEN, 0.0), _row(9, "orders_status_idx__rb", COPY)]
     )
     cluster.fail[sql.SQL_COMMIT] = psycopg.errors.SerializationFailure("restart transaction")
-    assert _executor(cluster).run_step(_spec(), "swap").done
+    assert _executor(cluster).run_step(_one(), "1:swap").done
     statements = [s for _, s, _ in cluster.log]
     assert statements.count(sql.SQL_ROLLBACK) == 1
     assert statements.count(sql.SQL_COMMIT) == 2
@@ -457,7 +475,7 @@ def test_swap_after_it_happened_does_nothing_and_holds_for_hinted_indexes():
             _row(9, "orders_status_idx", ORIGINAL),
         ]
     )
-    result = _executor(cluster).run_step(_spec(hinted_by_app=True), "swap")
+    result = _executor(cluster).run_step(_one(hinted_by_app=True), "1:swap")
     assert result.done and result.hold_for_health_window
     assert cluster.ddl() == []
 
@@ -466,10 +484,10 @@ def test_swap_holds_one_window_for_hinted_indexes_only():
     rows = [PK, _row(2, "orders_status_idx", HIDDEN, 0.0), _row(9, "orders_status_idx__rb", COPY)]
     assert (
         _executor(FakeCluster(rows))
-        .run_step(_spec(hinted_by_app=True), "swap")
+        .run_step(_one(hinted_by_app=True), "1:swap")
         .hold_for_health_window
     )
-    assert not _executor(FakeCluster(rows)).run_step(_spec(), "swap").hold_for_health_window
+    assert not _executor(FakeCluster(rows)).run_step(_one(), "1:swap").hold_for_health_window
 
 
 # --- step 6: drop the old index ------------------------------------------------------
@@ -483,7 +501,7 @@ def test_drop_removes_the_old_index():
             _row(9, "orders_status_idx", ORIGINAL),
         ]
     )
-    assert _executor(cluster).run_step(_spec(), "drop_old").done
+    assert _executor(cluster).run_step(_one(), "1:drop_old").done
     assert cluster.ddl() == [
         'DROP INDEX "shop"."public"."orders"@"orders_status_idx__rb_old" RESTRICT'
     ]
@@ -499,7 +517,7 @@ def test_drop_blocked_by_a_dependency_leaves_it_hidden_for_a_person():
     )
     drop = sql.drop_index(TABLE, "orders_status_idx__rb_old")
     cluster.fail[drop] = psycopg.errors.DependentObjectsStillExist("in use as unique constraint")
-    result = _executor(cluster).run_step(_spec(), "drop_old")
+    result = _executor(cluster).run_step(_one(), "1:drop_old")
     assert result.done
     assert "orders_status_idx__rb_old" in result.manual_action
     assert "CASCADE" not in " ".join(cluster.ddl())
@@ -507,7 +525,7 @@ def test_drop_blocked_by_a_dependency_leaves_it_hidden_for_a_person():
 
 def test_drop_after_it_happened_does_nothing():
     cluster = FakeCluster([PK, _row(9, "orders_status_idx", ORIGINAL)])
-    assert _executor(cluster).run_step(_spec(), "drop_old").done
+    assert _executor(cluster).run_step(_one(), "1:drop_old").done
     assert cluster.ddl() == []
 
 
@@ -528,7 +546,7 @@ def test_drop_after_it_happened_does_nothing():
 )
 def test_restore_makes_the_hidden_old_index_visible_again(rows):
     cluster = FakeCluster(rows)
-    notes = _executor(cluster).restore(_spec(visibility=0.5))
+    notes = _executor(cluster).restore(_one(visibility=0.5))
     assert len(cluster.ddl()) == 1
     assert cluster.ddl()[0].endswith("VISIBILITY 0.50")
     assert notes
@@ -536,35 +554,109 @@ def test_restore_makes_the_hidden_old_index_visible_again(rows):
 
 def test_restore_with_nothing_changed_does_nothing():
     cluster = FakeCluster([PK, _row(2, "orders_status_idx", ORIGINAL)])
-    assert _executor(cluster).restore(_spec()) == []
+    assert _executor(cluster).restore(_one()) == []
     assert cluster.ddl() == []
 
 
-# --- statistics graph tasks ----------------------------------------------------------
+# --- one task per table -------------------------------------------------------------
+
+CUSTOMER = "CREATE INDEX orders_customer_idx ON public.orders (customer_id ASC)"
+CUSTOMER_COPY = "CREATE INDEX orders_customer_idx__rb ON public.orders (customer_id ASC)"
+REBUILD = ("check", "create_copy", "verify", "hide_old", "swap", "drop_old")
 
 
-def _stats_spec(action, restore):
-    spec = _spec()
-    spec.pop("index")
-    return spec | {"action": action, "restore": restore}
+def _two(**task):
+    return _task(
+        _spec(),
+        _spec(name="orders_customer_idx", index_id=3, create_statement=CUSTOMER),
+        **task,
+    )
 
 
-def test_steps_per_action():
+def _stats_task(restore):
+    return _task(_spec(), turn_off=True, restore=restore)
+
+
+def test_steps_rebuild_each_index_in_turn():
     e = _executor(FakeCluster([]))
-    assert e.steps(_spec()) == ("check", "create_copy", "verify", "hide_old", "swap", "drop_old")
-    assert e.steps(_stats_spec("stats_off", "reset")) == ("stats_off",)
-    assert e.steps(_stats_spec("stats_restore", "reset")) == ("stats_restore",)
+    assert e.steps(_one()) == tuple(f"1:{s}" for s in REBUILD)
+    assert e.steps(_two()) == tuple(f"1:{s}" for s in REBUILD) + tuple(f"2:{s}" for s in REBUILD)
+
+
+def test_steps_turn_auto_stats_off_first_and_restore_last_when_planned():
+    steps = _executor(FakeCluster([])).steps(_two(turn_off=True, restore="reset"))
+    assert steps[0] == "stats_off"
+    assert steps[1:-1] == tuple(f"{n}:{s}" for n in (1, 2) for s in REBUILD)
+    assert steps[-1] == "stats_restore"
+
+
+def test_a_step_works_on_its_own_index_and_names_it():
+    cluster = FakeCluster(
+        [PK, _row(2, "orders_status_idx", ORIGINAL), _row(3, "orders_customer_idx", CUSTOMER)],
+        jobs=[(77, "CREATE INDEX orders_customer_idx__rb ON shop.public.orders (x)", "succeeded")],
+    )
+    result = _executor(cluster).run_step(_two(), "2:create_copy")
+    assert result.done
+    assert cluster.ddl() == [
+        sql.create_index_copy(
+            sql.parse_create_index(CUSTOMER), database="shop", copy_name="orders_customer_idx__rb"
+        )
+    ]
+    assert result.note.startswith("orders_customer_idx: create_copy")
+    assert result.job_ids == (77,)
+
+
+def test_running_jobs_cover_every_index_of_the_table():
+    cluster = FakeCluster(
+        [PK],
+        jobs=[
+            (5, "CREATE INDEX orders_status_idx__rb ON shop.public.orders (status)", "running"),
+            (6, "CREATE INDEX orders_customer_idx__rb ON shop.public.orders (c)", "paused"),
+            (7, "CREATE INDEX orders_customer_idx__rb ON shop.public.orders (c)", "succeeded"),
+        ],
+    )
+    assert sorted(_executor(cluster).running_jobs(_two())) == [5, 6]
+
+
+def test_only_the_last_index_gives_back_the_lane_slot_in_its_window():
+    rows = [
+        PK,
+        _row(2, "orders_status_idx", ORIGINAL),
+        _row(8, "orders_status_idx__rb", COPY),
+        _row(3, "orders_customer_idx", CUSTOMER),
+        _row(9, "orders_customer_idx__rb", CUSTOMER_COPY),
+    ]
+    e = _executor(FakeCluster(rows))
+    first = e.run_step(_two(), "1:hide_old")
+    last = e.run_step(_two(), "2:hide_old")
+    assert first.hold_for_health_window and not first.release_slot
+    assert last.hold_for_health_window and last.release_slot
+
+
+def test_a_one_index_table_gives_back_its_slot_in_its_window():
+    rows = [PK, _row(2, "orders_status_idx", ORIGINAL), _row(9, "orders_status_idx__rb", COPY)]
+    assert _executor(FakeCluster(rows)).run_step(_one(), "1:hide_old").release_slot
+
+
+def test_unknown_steps_are_refused():
+    e = _executor(FakeCluster([]))
+    for step in ("stats_off", "check", "3:check", "1:explode", "x:check"):
+        with pytest.raises(ValueError):
+            e.run_step(_two(), step)
+
+
+# --- automatic statistics around the rebuilds ---------------------------------------
 
 
 def test_stats_off_sets_the_table_option():
     cluster = FakeCluster([], options="")
-    assert _executor(cluster).run_step(_stats_spec("stats_off", "reset"), "stats_off").done
+    assert _executor(cluster).run_step(_stats_task("reset"), "stats_off").done
     assert cluster.ddl() == [sql.set_table_auto_stats(TABLE, False)]
 
 
 def test_stats_off_when_already_off_does_nothing():
     cluster = FakeCluster([], options="sql_stats_automatic_collection_enabled=false")
-    assert _executor(cluster).run_step(_stats_spec("stats_off", "reset"), "stats_off").done
+    assert _executor(cluster).run_step(_stats_task("reset"), "stats_off").done
     assert cluster.ddl() == []
 
 
@@ -577,8 +669,7 @@ def test_stats_off_when_already_off_does_nothing():
 )
 def test_stats_restore_puts_back_the_exact_original_form(restore, statement):
     cluster = FakeCluster([], options="sql_stats_automatic_collection_enabled=false")
-    spec = _stats_spec("stats_restore", restore)
-    assert _executor(cluster).run_step(spec, "stats_restore").done
+    assert _executor(cluster).run_step(_stats_task(restore), "stats_restore").done
     assert cluster.ddl() == [statement]
 
 
@@ -588,20 +679,85 @@ def test_stats_restore_puts_back_the_exact_original_form(restore, statement):
 )
 def test_stats_restore_when_already_restored_does_nothing(restore, options):
     cluster = FakeCluster([], options=options)
-    assert _executor(cluster).run_step(_stats_spec("stats_restore", restore), "stats_restore").done
+    assert _executor(cluster).run_step(_stats_task(restore), "stats_restore").done
     assert cluster.ddl() == []
 
 
-def test_stop_restores_the_table_option_from_either_graph_task():
-    for action in ("stats_off", "stats_restore"):
-        cluster = FakeCluster([], options="sql_stats_automatic_collection_enabled=false")
-        _executor(cluster).restore(_stats_spec(action, "reset"))
-        assert cluster.ddl() == [sql.reset_table_auto_stats(TABLE)]
+# --- restore on stop, cancel or failure ---------------------------------------------
 
 
-def test_unknown_steps_are_refused():
-    with pytest.raises(ValueError):
-        _executor(FakeCluster([])).run_step(_spec(), "stats_off")
+def test_restore_puts_back_the_table_option_and_every_hidden_index():
+    cluster = FakeCluster(
+        [
+            PK,
+            _row(2, "orders_status_idx__rb_old", OLD_HIDDEN, 0.0),
+            _row(8, "orders_status_idx", ORIGINAL),
+            _row(3, "orders_customer_idx", CUSTOMER + " NOT VISIBLE", 0.0),
+            _row(9, "orders_customer_idx__rb", CUSTOMER_COPY),
+        ],
+        options="sql_stats_automatic_collection_enabled=false",
+    )
+    notes = _executor(cluster).restore(_two(turn_off=True, restore="reset"))
+    assert cluster.ddl() == [
+        sql.alter_index_visibility(TABLE, "orders_status_idx__rb_old", 1.0),
+        sql.alter_index_visibility(TABLE, "orders_customer_idx", 1.0),
+        sql.reset_table_auto_stats(TABLE),
+    ]
+    assert len(notes) == 3
+
+
+def test_restore_never_touches_auto_stats_the_task_did_not_turn_off():
+    cluster = FakeCluster(
+        [PK, _row(2, "orders_status_idx", ORIGINAL)],
+        options="sql_stats_automatic_collection_enabled=false",
+    )
+    assert _executor(cluster).restore(_one()) == []
+    assert cluster.ddl() == []
+
+
+def test_restore_skips_an_index_dropped_since_the_plan():
+    cluster = FakeCluster(
+        [PK, _row(2, "orders_status_idx", ORIGINAL)],
+        options="sql_stats_automatic_collection_enabled=false",
+    )
+    notes = _executor(cluster).restore(_two(turn_off=True, restore="reset"))
+    assert cluster.ddl() == [sql.reset_table_auto_stats(TABLE)]
+    assert notes == ["restored sql_stats_automatic_collection_enabled (reset)"]
+
+
+def test_restore_finds_a_hidden_original_by_its_id_whatever_its_name():
+    renamed = "CREATE INDEX elsewhere ON public.orders (status ASC) STORING (total) NOT VISIBLE"
+    cluster = FakeCluster([PK, _row(2, "elsewhere", renamed, 0.0)])
+    assert _executor(cluster).restore(_one())
+    assert cluster.ddl() == [sql.alter_index_visibility(TABLE, "elsewhere", 1.0)]
+
+
+def test_restore_carries_on_past_a_failure_and_says_what_is_left():
+    cluster = FakeCluster(
+        [PK, _row(2, "orders_status_idx", HIDDEN, 0.0), _row(9, "orders_status_idx__rb", COPY)],
+        options="sql_stats_automatic_collection_enabled=false",
+    )
+    hide = sql.alter_index_visibility(TABLE, "orders_status_idx", 1.0)
+    cluster.fail[hide] = psycopg.OperationalError("server said db.invalid:26257 refused")
+    with pytest.raises(ex.RestoreIncomplete) as caught:
+        _executor(cluster).restore(_task(_spec(), turn_off=True, restore="reset"))
+    # The table option was still put back after the index failed.
+    assert cluster.ddl()[-1] == sql.reset_table_auto_stats(TABLE)
+    assert caught.value.left == ("visibility of orders_status_idx",)
+    assert caught.value.restored == ("restored sql_stats_automatic_collection_enabled (reset)",)
+    # Only the console's own words: never the server's message.
+    assert "db.invalid" not in str(caught.value)
+
+
+def test_restore_reports_auto_stats_left_off():
+    cluster = FakeCluster(
+        [PK, _row(2, "orders_status_idx", ORIGINAL)],
+        options="sql_stats_automatic_collection_enabled=false",
+    )
+    cluster.fail[sql.reset_table_auto_stats(TABLE)] = psycopg.OperationalError("boom")
+    with pytest.raises(ex.RestoreIncomplete) as caught:
+        _executor(cluster).restore(_stats_task("reset"))
+    assert caught.value.left == ("auto stats",)
 
 
 def test_every_step_closes_its_connection():
@@ -617,7 +773,7 @@ def test_every_step_closes_its_connection():
 
     e = ex.IndexRebuildExecutor(connect)
     for step in ("check", "create_copy", "verify", "hide_old", "swap"):
-        e.run_step(_spec(), step)
+        e.run_step(_one(), f"1:{step}")
     assert opened and all(c.closed for c in opened)
 
 

@@ -3,7 +3,7 @@ Playwright smoke test (see playwright.config.ts).
 
 Needs JOBCONSOLE_TEST_URL (a local, disposable CockroachDB; never commit one) and a
 built UI in ../dist. Creates a uniquely named database, seeds two runs (one running
-with tasks, edges, events, a gate and health samples; one waiting for its dry-run
+with a task per table, events, a gate and health samples; one waiting for its dry-run
 approval), serves on 127.0.0.1:$JOBCONSOLE_E2E_PORT, and drops the database on exit.
 
 The other-jobs line reads the same local cluster as its "target" (the seeded database
@@ -51,13 +51,32 @@ def _sizing(size, est, disk=0):
     }
 
 
-def _task(name, size, action, est, disk=0, table=1):
+def _task(table, size, indexes, *, table_id, turn_off=False):
+    """A table task: `indexes` is a list of (name, est seconds, disk bytes)."""
+    entries = [
+        {
+            "index": {"name": name, "visibility": 1.0},
+            "copy_name": f"{name}__rb",
+            "old_name": f"{name}__rb_old",
+            "sizing": _sizing(size, est, int(disk)),
+        }
+        for name, est, disk in indexes
+    ]
+    count = len(entries)
     return model.NewTask(
         kind="index_rebuild",
-        name=name,
+        name=f"rebuild {count} {'index' if count == 1 else 'indexes'} on {table}",
         size_class=size,
-        resource_keys=(f"table:{table}",),
-        spec={"action": action, "sizing": _sizing(size, est, disk)},
+        resource_keys=(f"table:{table_id}",),
+        spec={
+            "action": "rebuild_table",
+            "table": table,
+            "indexes": entries,
+            "auto_stats": {"turn_off": turn_off, "restore": "reset" if turn_off else None},
+            "sizing": _sizing(
+                size, sum(e for _, e, _ in indexes), int(max(d for _, _, d in indexes))
+            ),
+        },
     )
 
 
@@ -76,126 +95,71 @@ def seed(conn: psycopg.Connection) -> None:
         conn, cluster, name="rebuild app", kind="index_rebuild", policy={"database": DB}
     )
     store.approve_run(conn, run)
-    specs = [
-        # name, size, action, est seconds, disk bytes, table, state, start min ago, end min ago
+    # One task per table, in the lane of its largest index. Each row: table, lane,
+    # indexes (name, est seconds, disk bytes), turn auto stats off, state, current step,
+    # started and finished (minutes ago).
+    tables = [
         (
-            "statistics off on app.public.orders",
-            "small",
-            "stats_off",
-            1,
-            0,
-            1,
-            "succeeded",
-            50,
-            49.9,
-        ),
-        (
-            "rebuild orders_created_idx on app.public.orders",
+            "app.public.orders",
             "huge",
-            "rebuild_index",
-            1500,
-            9e10,
-            1,
-            "succeeded",
-            45,
-            20,
-        ),
-        (
-            "rebuild orders_status_idx on app.public.orders",
-            "large",
-            "rebuild_index",
-            1800,
-            3e10,
-            1,
+            [
+                ("orders_created_idx", 1500, 9e10),
+                ("orders_status_idx", 1800, 3e10),
+                ("orders_total_idx", 900, 1e10),
+            ],
+            True,
             "running",
-            15,
+            "2:create_copy",
+            50,
             None,
         ),
         (
-            "rebuild items_sku_idx on app.public.items",
+            "app.public.items",
             "large",
-            "rebuild_index",
-            1200,
-            2e10,
-            2,
+            [("items_sku_idx", 1200, 2e10), ("items_price_idx", 300, 3e9)],
+            False,
             "paused",
+            "1:create_copy",
             10,
             None,
         ),
         (
-            "rebuild items_name_idx on app.public.items",
+            "app.public.carts",
             "medium",
-            "rebuild_index",
-            400,
-            4e9,
-            3,
-            "succeeded",
-            40,
-            33,
-        ),
-        (
-            "rebuild carts_user_idx on app.public.carts",
-            "medium",
-            "rebuild_index",
-            400,
-            4e9,
-            4,
-            "succeeded",
+            [("carts_user_idx", 400, 4e9), ("carts_created_idx", 600, 6e9)],
+            False,
+            "running",
+            "2:create_copy",
             30,
-            24,
+            None,
         ),
         (
-            "rebuild users_email_idx on app.public.users",
+            "app.public.users",
             "medium",
-            "rebuild_index",
-            500,
-            5e9,
-            5,
+            [("users_email_idx", 500, 5e9), ("users_name_idx", 300, 3e9)],
+            True,
             "failed",
+            "1:create_copy",
             22,
             18,
         ),
         (
-            "rebuild carts_created_idx on app.public.carts",
+            "app.public.sessions",
             "medium",
-            "rebuild_index",
-            600,
-            6e9,
-            4,
-            "running",
-            6,
-            None,
+            [("sessions_user_idx", 400, 4e9)],
+            False,
+            "succeeded",
+            "1:drop_old",
+            40,
+            33,
         ),
         (
-            "rebuild orders_total_idx on app.public.orders",
+            "app.public.accounts",
             "large",
-            "rebuild_index",
-            900,
-            1e10,
-            1,
+            [("accounts_owner_idx", 900, 1e10)],
+            False,
             "ready",
             None,
-            None,
-        ),
-        (
-            "rebuild items_price_idx on app.public.items",
-            "medium",
-            "rebuild_index",
-            300,
-            3e9,
-            2,
-            "pending",
-            None,
-            None,
-        ),
-        (
-            "restore statistics on app.public.orders",
-            "small",
-            "stats_restore",
-            1,
-            0,
-            1,
-            "pending",
             None,
             None,
         ),
@@ -203,47 +167,40 @@ def seed(conn: psycopg.Connection) -> None:
     for i in range(10):
         start = 48 - i * 4
         state = "succeeded" if i < 8 else "running"
-        end = start - 2 if state == "succeeded" else None
-        specs.append(
+        tables.append(
             (
-                f"rebuild small_{i}_idx on app.public.t{i}",
+                f"app.public.t{i}",
                 "small",
-                "rebuild_index",
-                120,
-                1e8,
-                10 + i,
+                [(f"small_{i}_idx", 120, 1e8)],
+                False,
                 state,
+                "1:drop_old" if state == "succeeded" else "1:create_copy",
                 start,
-                end,
+                start - 2 if state == "succeeded" else None,
             )
         )
-    specs.append(
+    tables.append(
         (
-            "rebuild small_9b_idx on app.public.t9",
+            "app.public.t10",
             "small",
-            "rebuild_index",
-            120,
-            1e8,
-            30,
+            [("small_10_idx", 120, 1e8)],
+            False,
             "pending",
             None,
             None,
+            None,
         )
     )
-    # Every task on a table shares the lane of the table's biggest index: one table's
-    # tasks run one at a time anyway (they share its lock), so they read as one row.
-    rank = {"small": 0, "medium": 1, "large": 2, "huge": 3}
-    lane: dict[int, str] = {}
-    for spec in specs:
-        size, table = spec[1], spec[5]
-        if rank[size] > rank[lane.get(table, "small")]:
-            lane[table] = size
-    specs = [(sp[0], lane.get(sp[5], sp[1]), *sp[2:]) for sp in specs]
     ids = store.add_tasks(
-        conn, run, [_task(n, s, a, e, int(d), tb) for n, s, a, e, d, tb, *_ in specs]
+        conn,
+        run,
+        [
+            _task(table, size, indexes, table_id=n + 1, turn_off=off)
+            for n, (table, size, indexes, off, *_rest) in enumerate(tables)
+        ],
     )
-    by_name = dict(zip([s[0] for s in specs], ids, strict=True))
-    for (_name, *_rest, state, start, end), tid in zip(specs, ids, strict=True):
+    by_table = dict(zip([t[0] for t in tables], ids, strict=True))
+    for (_t, _s, _i, _o, state, step, start, end), tid in zip(tables, ids, strict=True):
         conn.execute(
             "UPDATE tasks SET state = %s, started_at = %s, finished_at = %s, "
             "current_step = %s, last_error = %s WHERE id = %s",
@@ -251,48 +208,43 @@ def seed(conn: psycopg.Connection) -> None:
                 state,
                 ago(start) if start is not None else None,
                 ago(end) if end is not None else None,
-                "create_copy" if state in ("running", "paused") else None,
+                step,
                 "StepError" if state == "failed" else None,
                 tid,
             ),
         )
-    stats_off = by_name["statistics off on app.public.orders"]
-    restore = by_name["restore statistics on app.public.orders"]
-    orders = [n for n in by_name if n.endswith("on app.public.orders") and n.startswith("rebuild")]
-    store.add_edges(
-        conn,
-        run,
-        [(by_name[n], stats_off) for n in orders] + [(restore, by_name[n]) for n in orders],
-    )
-    store.add_gate(
-        conn,
-        run,
-        "after the orders table",
-        [by_name["rebuild items_price_idx on app.public.items"]],
-    )
+    store.add_gate(conn, run, "after the orders table", [by_table["app.public.accounts"]])
 
     def event(minutes, actor, kind, detail, task=None):
         conn.execute(
             "INSERT INTO events (run_id, task_id, ts, actor, kind, detail) "
             "VALUES (%s, %s, %s, %s, %s, %s)",
-            (run, by_name.get(task) if task else None, ago(minutes), actor, kind, Jsonb(detail)),
+            (run, by_table.get(task) if task else None, ago(minutes), actor, kind, Jsonb(detail)),
         )
 
     event(
         55,
         "ada",
         "plan_created",
-        {"text": "PLAN", "tasks": len(specs), "warnings": [], "notes": []},
+        {"text": "PLAN", "tasks": len(tables), "warnings": [], "notes": []},
     )
     event(51, "ada", "plan_approved", {})
     event(51, "controller", "health", {"level": "green", "reason": "Healthy"})
     event(
-        45,
+        50,
         "controller",
         "admitted",
-        {"size_class": "huge", "first_step": "create_copy"},
-        "rebuild orders_created_idx on app.public.orders",
+        {"size_class": "huge", "first_step": "stats_off"},
+        "app.public.orders",
     )
+    # Where each table's finished indexes end inside its bar.
+    for minutes, step, table in (
+        (49.9, "stats_off", "app.public.orders"),
+        (20, "1:drop_old", "app.public.orders"),
+        (24, "1:drop_old", "app.public.carts"),
+        (21.9, "stats_off", "app.public.users"),
+    ):
+        event(minutes, "controller", "step", {"step": step, "done": True, "note": ""}, table)
     event(
         13,
         "controller",
@@ -323,21 +275,29 @@ def seed(conn: psycopg.Connection) -> None:
         "otto",
         "desired_state",
         {"state": "paused", "reason": "hot table during the sale"},
-        "rebuild items_sku_idx on app.public.items",
+        "app.public.items",
     )
     event(
         5,
         "controller",
         "task_paused",
         {"by": "operator", "reason": "hot table during the sale", "job_ids": [1]},
-        "rebuild items_sku_idx on app.public.items",
+        "app.public.items",
     )
     event(
         18,
         "controller",
         "failed",
-        {"step": "create_copy", "error": "StepError"},
-        "rebuild users_email_idx on app.public.users",
+        {"step": "1:create_copy", "error": "StepError"},
+        "app.public.users",
+    )
+    # The restore after the failure could not put the table's auto stats back.
+    event(
+        18,
+        "controller",
+        "restore_failed",
+        {"error": "RestoreIncomplete", "left": ["auto stats"]},
+        "app.public.users",
     )
     event(
         1,
@@ -381,16 +341,7 @@ def seed(conn: psycopg.Connection) -> None:
     store.add_tasks(
         conn,
         planned,
-        [
-            _task(
-                "rebuild reviews_item_idx on app.public.reviews",
-                "medium",
-                "rebuild_index",
-                300,
-                int(3e9),
-                40,
-            )
-        ],
+        [_task("app.public.reviews", "medium", [("reviews_item_idx", 300, 3e9)], table_id=40)],
     )
     conn.execute(
         "INSERT INTO events (run_id, task_id, actor, kind, detail) "
@@ -400,8 +351,9 @@ def seed(conn: psycopg.Connection) -> None:
             Jsonb(
                 {
                     "text": (
-                        "Dry-run plan for app: 1 index to rebuild\n"
-                        "  medium  rebuild reviews_item_idx"
+                        "Dry-run plan for app: 1 index on 1 table\n"
+                        "1. medium  rebuild 1 index on app.public.reviews\n"
+                        "   - reviews_item_idx"
                     ),
                     "tasks": 1,
                     "warnings": [

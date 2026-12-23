@@ -7,7 +7,7 @@ caller of run_step().
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -21,6 +21,8 @@ class StepResult:
     job_ids: CockroachDB jobs the step started or is waiting on, for the controller to
         record, show, and pause or resume.
     hold_for_health_window: keep the next step back for one healthy window.
+    release_slot: the task's heavy work is over; it may give back its lane slot (it
+        keeps its resource keys and disk) while it runs its remaining light steps.
     manual_action: something a person must do by hand; the task can still succeed.
     """
 
@@ -28,12 +30,24 @@ class StepResult:
     note: str = ""
     job_ids: tuple[int, ...] = ()
     hold_for_health_window: bool = False
+    release_slot: bool = False
     manual_action: str = ""
 
 
 class StepError(RuntimeError):
     """The target is not in a state the step can work from. Nothing was changed; a
     person should look before the task is retried."""
+
+
+class RestoreIncomplete(RuntimeError):
+    """restore() could not put everything back. `left` names what is still changed, in
+    the console's own words (never a server message, which can carry a host or user);
+    `restored` is what it did put back."""
+
+    def __init__(self, left: Sequence[str], restored: Sequence[str]) -> None:
+        self.left = tuple(left)
+        self.restored = tuple(restored)
+        super().__init__("not restored: " + "; ".join(self.left))
 
 
 class Executor(Protocol):

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { api } from "../api";
 import { chartDefs, markersFrom } from "../lib/charts";
 import { layoutRunGraph } from "../lib/runGraph";
+import { restoreWarnings } from "../lib/tableTask";
 import type { Me, RunDesired, Task } from "../types";
 import { usePoll } from "../usePoll";
 import { Controls } from "./Controls";
@@ -11,6 +12,7 @@ import { HealthStrip } from "./HealthStrip";
 import { MetricChart } from "./MetricChart";
 import { PlanReview } from "./PlanReview";
 import { RunGraphView } from "./RunGraph";
+import { RestoreWarnings } from "./RestoreWarnings";
 import { RunProgress } from "./RunProgress";
 import { TaskTable } from "./TaskPanel";
 
@@ -47,10 +49,11 @@ export function RunView({ runId, me }: { runId: string; me: Me }) {
 
   const d = main.data;
   const graph = useMemo(
-    () => (d && d.run.lanes ? layoutRunGraph(d.tasks, d.edges, d.run.lanes, d.now) : null),
+    () => (d && d.run.lanes ? layoutRunGraph(d.tasks, d.edges, d.run.lanes, d.now, d.events) : null),
     [d],
   );
   const markers = useMemo(() => (d ? markersFrom(d.events) : []), [d]);
+  const leftChanged = useMemo(() => (d ? restoreWarnings(d.tasks, d.events) : []), [d]);
 
   if (main.error && !d) return <p role="alert">{main.error}</p>;
   if (!d) return <p className="muted">Loading…</p>;
@@ -86,6 +89,7 @@ export function RunView({ runId, me }: { runId: string; me: Me }) {
         </span>
       </header>
       <HealthStrip run={d.run} events={d.events} otherJobs={otherLine} />
+      <RestoreWarnings warnings={leftChanged} />
       {message && (
         <p className="message" role="alert">
           {message}

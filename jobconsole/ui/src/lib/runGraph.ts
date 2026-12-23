@@ -1,8 +1,10 @@
-// The run graph's layout: swim lanes as tracks, their slots as sub-tracks, tasks at
-// real times (queued ones at their estimated start), dependency edges across tracks,
-// and the small lane as one band with a count. Pure, so it is tested without a DOM.
-import type { Edge, Lanes, SizeClass, Task } from "../types";
+// The run graph's layout: swim lanes as tracks, their slots as sub-tracks, one bar per
+// table task at real times (queued ones at their estimated start) cut at its index
+// boundaries, dependency edges across tracks, and the small lane as one band with a
+// count. Pure, so it is tested without a DOM.
+import type { Edge, Lanes, RunEvent, SizeClass, Task } from "../types";
 import { SIZE_CLASSES } from "../types";
+import { indexSegments, type Segment } from "./tableTask";
 
 export interface Bar {
   task: Task;
@@ -12,6 +14,8 @@ export interface Bar {
   end: number;
   // Queued: placed at its estimated start, not a real time.
   estimated: boolean;
+  // A table task's indexes, in the order it rebuilds them.
+  segments: Segment[];
 }
 
 export interface LaneTrack {
@@ -50,7 +54,13 @@ interface Interval {
   estimated: boolean;
 }
 
-export function layoutRunGraph(tasks: Task[], edges: Edge[], lanes: Lanes, now: number): RunGraph {
+export function layoutRunGraph(
+  tasks: Task[],
+  edges: Edge[],
+  lanes: Lanes,
+  now: number,
+  events: RunEvent[] = [],
+): RunGraph {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const deps = new Map<string, string[]>();
   for (const e of edges) {
@@ -110,7 +120,7 @@ export function layoutRunGraph(tasks: Task[], edges: Edge[], lanes: Lanes, now: 
         slot = ends.findIndex((e) => e <= start);
         if (slot < 0) slot = ends.length;
         ends[slot] = end;
-        bars.push({ task: t, lane: cls, slot, start, end, estimated });
+        bars.push({ task: t, lane: cls, slot, start, end, estimated, segments: indexSegments(t, events, start, end) });
       }
       anchors[t.id] = { lane: cls, slot, start, end };
     }

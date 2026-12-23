@@ -28,17 +28,17 @@ def test_read_catalog_and_plan(connect):
         time.sleep(0.5)
     result = planner.plan(catalog)
 
-    mine = [x for x in result.tasks if x.spec["table_name"] == t]
-    by_index = {x.spec["index"]["name"]: x for x in mine}
+    [mine] = [x for x in result.tasks if x.spec["table_name"] == t]  # one task per table
+    assert mine.spec["table_bytes"] > 0
+    by_index = {e["index"]["name"]: e["index"] for e in mine.spec["indexes"]}
     assert sorted(by_index) == sorted([f"{t}_a_idx", f"{t}_c_key", f"{t}_b_idx"])
     a = by_index[f"{t}_a_idx"]
-    assert a.spec["table_bytes"] > 0
-    assert a.spec["index"]["bytes"] > 0
-    assert a.spec["index"]["storing"] == ["b"]
-    assert a.spec["index"]["hinted_by_app"] is True
-    assert by_index[f"{t}_c_key"].spec["index"]["unique"] is True
-    assert by_index[f"{t}_b_idx"].spec["index"]["partial"] is True
-    assert by_index[f"{t}_b_idx"].spec["index"]["hinted_by_app"] is False
+    assert a["bytes"] > 0
+    assert a["storing"] == ["b"]
+    assert a["hinted_by_app"] is True
+    assert by_index[f"{t}_c_key"]["unique"] is True
+    assert by_index[f"{t}_b_idx"]["partial"] is True
+    assert by_index[f"{t}_b_idx"]["hinted_by_app"] is False
     assert catalog.cluster_auto_stats is True
     # The text renders and names every task.
     text = planner.render_plan(result)

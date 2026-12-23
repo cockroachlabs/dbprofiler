@@ -3,13 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { at, event, run, T0, task } from "../lib/testdata";
 import { chartDefs } from "../lib/charts";
 import { layoutRunGraph } from "../lib/runGraph";
+import { restoreWarnings } from "../lib/tableTask";
 import { Controls } from "./Controls";
 import { EventLog } from "./EventLog";
 import { HealthStrip } from "./HealthStrip";
 import { MetricChart } from "./MetricChart";
 import { RunProgress } from "./RunProgress";
 import { PlanReview } from "./PlanReview";
+import { RestoreWarnings } from "./RestoreWarnings";
 import { RunGraphView } from "./RunGraph";
+import { TaskTable } from "./TaskPanel";
 
 afterEach(cleanup);
 
@@ -77,24 +80,70 @@ describe("RunGraph", () => {
   });
 });
 
+describe("RunGraph index boundaries", () => {
+  it("draws one bar per table with a tick between its indexes and names them", () => {
+    const t = task({
+      indexes: ["a_idx", "b_idx", "c_idx"],
+      state: "running",
+      current_step: "2:create_copy",
+      started_at: at(0),
+      est: 300,
+      name: "rebuild 3 indexes on app.public.orders",
+    });
+    const events = [event("step", 90, { step: "1:drop_old", done: true }, { task_id: t.id })];
+    const g = layoutRunGraph([t], [], run().lanes!, T0 + 100_000, events);
+    const { container } = render(<RunGraphView graph={g} now={T0 + 100_000} onSelect={vi.fn()} />);
+    expect(container.querySelectorAll("rect.task")).toHaveLength(1);
+    expect(container.querySelectorAll("line.index-boundary")).toHaveLength(2);
+    expect(container.querySelectorAll("rect.index-done")).toHaveLength(1);
+    expect(screen.getByLabelText(/indexes: a_idx done, b_idx running, c_idx queued/)).toBeTruthy();
+  });
+});
+
 describe("RunProgress", () => {
-  it("gives one overall status of the index rebuilds", () => {
+  it("gives one overall status of the index rebuilds across the table tasks", () => {
     render(
       <RunProgress
         tasks={[
-          task({ action: "stats_off", state: "succeeded" }),
-          task({ state: "succeeded" }),
-          task({ state: "running" }),
-          task({ state: "failed" }),
-          task({ state: "pending" }),
+          task({ indexes: ["a", "b"], turnOff: true, state: "succeeded" }),
+          task({ indexes: ["c", "d"], state: "running", current_step: "2:verify" }),
+          task({ indexes: ["e"], state: "failed", current_step: "1:check" }),
+          task({ indexes: ["f"], state: "pending" }),
         ]}
       />,
     );
     const box = screen.getByLabelText("Progress");
     expect(box.textContent).toContain("Index rebuilds");
-    expect(box.textContent).toContain("1 of 4 done");
+    expect(box.textContent).toContain("3 of 6 done on 4 tables");
     expect(box.textContent).toContain("1 running · 1 failed · 1 queued");
     expect(box.textContent).not.toContain("stats");
+  });
+});
+
+describe("RestoreWarnings", () => {
+  it("names a table left with auto stats off and gives the statement to fix it", () => {
+    const t = task({ indexes: ["a"], turnOff: true, state: "failed" });
+    const events = [
+      event("step", 1, { step: "stats_off", done: true }, { task_id: t.id }),
+      event("restore_failed", 5, { error: "RestoreIncomplete", left: ["auto stats"] }, { task_id: t.id }),
+    ];
+    render(<RestoreWarnings warnings={restoreWarnings([t], events)} />);
+    const box = screen.getByLabelText("Left changed");
+    expect(box.textContent).toContain(`Automatic statistics may still be off on ${t.spec.table}`);
+    expect(box.textContent).toContain(`ALTER TABLE ${t.spec.table} RESET (sql_stats_automatic_collection_enabled);`);
+  });
+
+  it("shows nothing when every restore worked", () => {
+    const { container } = render(<RestoreWarnings warnings={[]} />);
+    expect(container.textContent).toBe("");
+  });
+});
+
+describe("TaskTable", () => {
+  it("names the index the current step works on", () => {
+    const t = task({ indexes: ["a_idx", "b_idx"], state: "running", current_step: "2:swap" });
+    render(<TaskTable title="Tasks" tasks={[t]} role="viewer" onAct={vi.fn()} />);
+    expect(screen.getByText("b_idx (2 of 2): swap")).toBeTruthy();
   });
 });
 

@@ -3,7 +3,8 @@
 Each safety property is shown together with the failure it guards against, so each
 test is known to be able to fail: plain renames break hinted queries where the
 transactional swap does not; a naive re-run breaks where the phase-aware re-run
-finishes; a rebuild triggers a statistics refresh where the graph suppresses it.
+finishes; a rebuild triggers a statistics refresh where turning automatic statistics
+off for the table suppresses it.
 
 The DDL, CREATE STATISTICS and cluster setting used here to build fixtures run only
 against the disposable database and cluster the integration suite owns.
@@ -21,6 +22,7 @@ from jobconsole.processors.index_rebuild import planner
 from jobconsole.processors.index_rebuild.executor import (
     REBUILD_STEPS,
     IndexRebuildExecutor,
+    step_name,
     swap_names,
 )
 from jobconsole.sizing import SizeThresholds
@@ -45,12 +47,19 @@ def _tasks(conn, table, thresholds=None):
 
 
 def _rebuild_spec(conn, table, index):
-    [task] = [
-        t
-        for t in _tasks(conn, table)
-        if t.spec["action"] == "rebuild_index" and t.spec["index"]["name"] == index
-    ]
-    return task.spec
+    """The table's planned task, narrowed to rebuilding one index."""
+    [task] = _tasks(conn, table)
+    [entry] = [e for e in task.spec["indexes"] if e["index"]["name"] == index]
+    return task.spec | {"indexes": [entry], "auto_stats": {"turn_off": False, "restore": None}}
+
+
+def _ix(spec, n=1):
+    return spec["indexes"][n - 1]
+
+
+def _first(k):
+    """The first k rebuild steps of a one-index task."""
+    return tuple(step_name(1, s) for s in REBUILD_STEPS[:k])
 
 
 def _indexes(conn, table):
@@ -71,7 +80,8 @@ def _schema_changes(conn, table):
     ).fetchall()
 
 
-def _run_all(executor, spec, steps=REBUILD_STEPS, timeout=120):
+def _run_all(executor, spec, steps=None, timeout=120):
+    steps = executor.steps(spec) if steps is None else steps
     results = []
     for step in steps:
         deadline = time.monotonic() + timeout
@@ -86,13 +96,14 @@ def _run_all(executor, spec, steps=REBUILD_STEPS, timeout=120):
 
 
 def _assert_rebuilt_cleanly(conn, table, spec):
-    name = spec["index"]["name"]
     found = _indexes(conn, table)
-    assert set(found) == {name}, found  # no __rb, no __rb_old
-    index_id, visibility, statement = found[name]
-    assert index_id != spec["index"]["index_id"]  # really rebuilt
-    assert statement == spec["index"]["create_statement"]  # definition intact
-    assert visibility == spec["index"]["visibility"]
+    assert set(found) == {e["index"]["name"] for e in spec["indexes"]}, found  # no leftovers
+    for entry in spec["indexes"]:
+        index = entry["index"]
+        index_id, visibility, statement = found[index["name"]]
+        assert index_id != index["index_id"]  # really rebuilt
+        assert statement == index["create_statement"]  # definition intact
+        assert visibility == index["visibility"]
     assert _schema_changes(conn, table) == []
 
 
@@ -109,13 +120,39 @@ def test_a_rebuild_replaces_the_index_under_the_same_name(connect):
     _assert_rebuilt_cleanly(conn, t, spec)
 
 
+def test_a_table_task_rebuilds_every_index_in_turn(connect):
+    conn = connect()
+    t = _table(conn, indexes=("a", "b", "c"))
+    [task] = _tasks(conn, t)
+    assert len(task.spec["indexes"]) == 3
+    _run_all(IndexRebuildExecutor(connect), task.spec)
+    _assert_rebuilt_cleanly(conn, t, task.spec)
+
+
+@pytest.mark.parametrize("crash_after", [3, 6, 7, 12])
+def test_a_table_task_rerun_after_a_crash_skips_the_indexes_already_rebuilt(connect, crash_after):
+    conn = connect()
+    t = _table(conn, indexes=("a", "b"))
+    [task] = _tasks(conn, t)
+    executor = IndexRebuildExecutor(connect)
+    steps = executor.steps(task.spec)
+    _run_all(executor, task.spec, steps[:crash_after])
+    rebuilt = _indexes(conn, t)
+    rerun = IndexRebuildExecutor(connect)
+    _run_all(rerun, task.spec)
+    _assert_rebuilt_cleanly(conn, t, task.spec)
+    if crash_after >= 6:  # the first index was finished: the re-run did not rebuild it
+        first = _ix(task.spec)["index"]["name"]
+        assert _indexes(conn, t)[first] == rebuilt[first]
+
+
 @pytest.mark.parametrize("crash_after", range(1, len(REBUILD_STEPS) + 1))
 def test_a_rerun_after_a_crash_at_any_step_finishes_cleanly(connect, crash_after):
     conn = connect()
     t = _table(conn)
     spec = _rebuild_spec(conn, t, f"{t}_v_idx")
 
-    _run_all(IndexRebuildExecutor(connect), spec, REBUILD_STEPS[:crash_after])
+    _run_all(IndexRebuildExecutor(connect), spec, _first(crash_after))
     # A new executor, as after a restart, runs every step again from the start.
     rerun = IndexRebuildExecutor(connect)
     _run_all(rerun, spec)
@@ -132,11 +169,16 @@ def test_a_naive_rerun_without_phase_checks_fails(connect):
     conn = connect()
     t = _table(conn)
     spec = _rebuild_spec(conn, t, f"{t}_v_idx")
-    _run_all(IndexRebuildExecutor(connect), spec, REBUILD_STEPS[:5])
+    _run_all(IndexRebuildExecutor(connect), spec, _first(5))
     table = (spec["database"], spec["schema"], t)
+    entry = _ix(spec)
     with pytest.raises(psycopg.errors.DuplicateTable):
         swap_names(
-            connect(), table, spec["index"]["name"], copy=spec["copy_name"], old=spec["old_name"]
+            connect(),
+            table,
+            entry["index"]["name"],
+            copy=entry["copy_name"],
+            old=entry["old_name"],
         )
 
 
@@ -145,7 +187,7 @@ def test_a_crash_while_the_copy_builds_resumes_on_the_same_job(connect):
     t = _table(conn)
     spec = _rebuild_spec(conn, t, f"{t}_v_idx")
     first = IndexRebuildExecutor(connect)
-    _run_all(first, spec, REBUILD_STEPS[:1])
+    _run_all(first, spec, _first(1))
 
     opened = []
 
@@ -172,10 +214,10 @@ def test_a_crash_while_the_copy_builds_resumes_on_the_same_job(connect):
         worker.join(timeout=30)
         assert crashed and isinstance(crashed[0], psycopg.Error)
 
-        waiting = rerun.run_step(spec, "create_copy")
+        waiting = rerun.run_step(spec, "1:create_copy")
         assert not waiting.done
         assert len(waiting.job_ids) == 1
-        assert not rerun.run_step(spec, "verify").done
+        assert not rerun.run_step(spec, "1:verify").done
     finally:
         conn.execute("RESET CLUSTER SETTING jobs.debug.pausepoints")
     conn.execute("RESUME JOB %s", (waiting.job_ids[0],))
@@ -186,7 +228,7 @@ def test_a_crash_while_the_copy_builds_resumes_on_the_same_job(connect):
 
 def _swallow(executor, spec):
     try:
-        executor.run_step(spec, "create_copy")
+        executor.run_step(spec, "1:create_copy")
     except Exception as e:  # the crash this test causes
         return e
     return None
@@ -197,7 +239,7 @@ def test_stop_makes_the_hidden_original_visible_again(connect):
     t = _table(conn)
     spec = _rebuild_spec(conn, t, f"{t}_v_idx")
     executor = IndexRebuildExecutor(connect)
-    _run_all(executor, spec, REBUILD_STEPS[:4])
+    _run_all(executor, spec, _first(4))
     assert _indexes(conn, t)[f"{t}_v_idx"][1] == 0.0
     assert executor.restore(spec)
     assert _indexes(conn, t)[f"{t}_v_idx"][1] == 1.0
@@ -210,7 +252,7 @@ def test_an_index_dropped_since_the_plan_stops_the_task(connect):
     spec = _rebuild_spec(conn, t, f"{t}_v_idx")
     conn.execute(f"DROP INDEX {t}@{t}_v_idx")
     with pytest.raises(StepError):
-        IndexRebuildExecutor(connect).run_step(spec, "check")
+        IndexRebuildExecutor(connect).run_step(spec, "1:check")
 
 
 def test_a_unique_index_backing_a_constraint_is_left_for_a_person(connect):
@@ -222,10 +264,11 @@ def test_a_unique_index_backing_a_constraint_is_left_for_a_person(connect):
     conn.execute(f"INSERT INTO {t} SELECT i, i FROM generate_series(1, 100) AS i")
     spec = _rebuild_spec(conn, t, f"{t}_code_key")
     results = _run_all(IndexRebuildExecutor(connect), spec)
-    assert spec["old_name"] in results[-1].manual_action
+    old = _ix(spec)["old_name"]
+    assert old in results[-1].manual_action
     found = _indexes(conn, t)
-    assert set(found) == {spec["index"]["name"], spec["old_name"]}
-    assert found[spec["old_name"]][1] == 0.0  # left hidden
+    assert set(found) == {_ix(spec)["index"]["name"], old}
+    assert found[old][1] == 0.0  # left hidden
 
 
 # --- the swap is atomic for hinted queries -------------------------------------------
@@ -299,15 +342,12 @@ def test_control_plain_renames_do_hide_a_hinted_index(connect):
     assert any("not found" in e for e in errors), errors[:3]
 
 
-# --- statistics graph ----------------------------------------------------------------
+# --- automatic statistics around a table's rebuilds -----------------------------------
 
 
-def _graph(conn, table):
-    tasks = _tasks(conn, table, thresholds=TINY)
-    by_action = {}
-    for task in tasks:
-        by_action.setdefault(task.spec["action"], []).append(task.spec)
-    return by_action
+def _big_task(conn, table):
+    [task] = _tasks(conn, table, thresholds=TINY)
+    return task.spec
 
 
 def _options(conn, table):
@@ -331,7 +371,7 @@ def _wait_for_auto_stats(conn, tables, timeout=240):
             time.sleep(2)
 
 
-def test_statistics_graph_suppresses_the_refresh_and_restores_the_original_form(connect):
+def test_turning_auto_stats_off_suppresses_the_refresh_and_restores_the_original_form(connect):
     conn = connect()
     control = _table(conn, indexes=("a", "b"), rows=2000)
     treated = _table(conn, indexes=("a", "b"), rows=2000)
@@ -340,18 +380,17 @@ def test_statistics_graph_suppresses_the_refresh_and_restores_the_original_form(
     # settle first, as a table being rebuilt would have.
     _wait_for_auto_stats(conn, (control, treated))
 
-    graph = _graph(conn, treated)
-    assert set(graph) == {"stats_off", "rebuild_index", "stats_restore"}
-    assert graph["stats_restore"][0]["restore"] == "reset"
+    spec = _big_task(conn, treated)
+    assert spec["auto_stats"] == {"turn_off": True, "restore": "reset"}
     executor = IndexRebuildExecutor(connect)
+    steps = executor.steps(spec)
+    assert steps[0] == "stats_off" and steps[-1] == "stats_restore"
 
-    _run_all(executor, graph["stats_off"][0], ("stats_off",))
+    # Auto stats off, then every step of the first index.
+    _run_all(executor, spec, steps[:7])
     assert _options(conn, treated) == ["sql_stats_automatic_collection_enabled=false"]
     baseline = {t: _latest_stats(conn, t) for t in (control, treated)}
-
     _run_all(executor, _rebuild_spec(conn, control, f"{control}_a_idx"))
-    [treated_a] = [s for s in graph["rebuild_index"] if s["index"]["name"] == f"{treated}_a_idx"]
-    _run_all(executor, treated_a)
 
     # The control shows the refresh a rebuild triggers; without it this test could
     # pass against a cluster that never refreshes at all.
@@ -361,18 +400,35 @@ def test_statistics_graph_suppresses_the_refresh_and_restores_the_original_form(
         time.sleep(2)
     assert _latest_stats(conn, treated) == baseline[treated]
 
-    _run_all(executor, graph["stats_restore"][0], ("stats_restore",))
+    _run_all(executor, spec, steps[7:])  # the second index, then the restore
     assert _options(conn, treated) is None  # RESET, not "= true"
+    _assert_rebuilt_cleanly(conn, treated, spec)
 
 
-def test_statistics_restore_puts_back_an_explicit_value(connect):
+def test_auto_stats_restore_puts_back_an_explicit_value(connect):
     conn = connect()
     t = _table(conn, indexes=("a", "b"), options="sql_stats_automatic_collection_enabled = true")
-    graph = _graph(conn, t)
-    assert graph["stats_restore"][0]["restore"] == "true"
+    spec = _big_task(conn, t)
+    assert spec["auto_stats"]["restore"] == "true"
     executor = IndexRebuildExecutor(connect)
-    _run_all(executor, graph["stats_off"][0], ("stats_off",))
+    _run_all(executor, spec, ("stats_off", "1:check", "1:create_copy", "1:verify", "1:hide_old"))
     assert _options(conn, t) == ["sql_stats_automatic_collection_enabled=false"]
-    # A stop before the graph finishes restores from the off task's own record.
-    assert executor.restore(graph["stats_off"][0])
+    # A stop part way through puts back both the hidden index and the explicit value.
+    notes = executor.restore(spec)
+    assert len(notes) == 2
     assert _options(conn, t) == ["sql_stats_automatic_collection_enabled=true"]
+    assert all(visibility == 1.0 for _, visibility, _ in _indexes(conn, t).values())
+
+
+def test_a_table_with_auto_stats_already_off_is_never_turned_on(connect):
+    conn = connect()
+    t = _table(conn, indexes=("a", "b"), options="sql_stats_automatic_collection_enabled = false")
+    spec = _big_task(conn, t)
+    assert spec["auto_stats"] == {"turn_off": False, "restore": None}
+    executor = IndexRebuildExecutor(connect)
+    steps = executor.steps(spec)
+    _run_all(executor, spec, steps[:4])
+    executor.restore(spec)
+    assert _options(conn, t) == ["sql_stats_automatic_collection_enabled=false"]
+    _run_all(executor, spec)
+    assert _options(conn, t) == ["sql_stats_automatic_collection_enabled=false"]

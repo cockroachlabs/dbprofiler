@@ -10,10 +10,12 @@ The planner is split in two so most of it is testable without a database:
 read_catalog() runs the queries, parse_catalog() turns rows into a Catalog, and plan()
 turns a Catalog into tasks and edges.
 
-One task per secondary index, holding the resource key table:<id>, so two rebuilds of
-one table never overlap. A large or huge table with two or more indexes also gets a
-small statistics graph: turn automatic statistics off for the table, rebuild, then put
-the original setting back exactly as it was.
+One task per table, holding the resource key table:<id>. The task rebuilds the table's
+secondary indexes one after another, largest first, so all the work on a table runs
+in one lane slot and never overlaps. A large or huge table with two or more indexes
+also turns automatic statistics off for itself first and puts the original setting
+back exactly as it was at the end, inside the same task: otherwise every CREATE INDEX
+would be followed by a full statistics refresh of a large table.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from psycopg.rows import dict_row
 
 from jobconsole import sql
 from jobconsole.control import store
-from jobconsole.model import NewTask
+from jobconsole.model import SIZE_CLASSES, NewTask
 from jobconsole.sizing import (
     RateTable,
     SizeThresholds,
@@ -47,9 +49,7 @@ OLD_SUFFIX = "__rb_old"
 
 AUTO_STATS_OPTION = "sql_stats_automatic_collection_enabled"
 
-ACTION_REBUILD = "rebuild_index"
-ACTION_STATS_OFF = "stats_off"
-ACTION_STATS_RESTORE = "stats_restore"
+ACTION_REBUILD_TABLE = "rebuild_table"
 
 
 def copy_name(index_name: str) -> str:
@@ -253,20 +253,19 @@ def _table_spec(table: TableInfo) -> dict[str, Any]:
     }
 
 
-def _rebuild_task(
+def _index_entry(
     table: TableInfo,
     index: IndexInfo,
     *,
     hinted: bool,
     rates: RateTable,
     thresholds: SizeThresholds,
-) -> NewTask:
+) -> dict[str, Any]:
     definition = sql.parse_create_index(index.create_statement)
     sizing = size_index_rebuild(
         table.live_bytes or 0, index.live_bytes or 0, rates=rates, thresholds=thresholds
     )
-    spec = _table_spec(table) | {
-        "action": ACTION_REBUILD,
+    return {
         "index": {
             "name": index.name,
             "index_id": index.index_id,
@@ -282,30 +281,47 @@ def _rebuild_task(
         },
         "copy_name": copy_name(index.name),
         "old_name": old_name(index.name),
-        "stats_graph": False,
+        "sizing": sizing.to_json(),
+    }
+
+
+def _table_sizing(entries: Sequence[Mapping[str, Any]]) -> Sizing:
+    """The whole table's work: the sum of its rebuilds, in the lane of the largest. They
+    run one at a time and each old index is dropped before the next build starts, so
+    the most extra disk held at once is the largest index."""
+    sizings = [Sizing.from_json(e["sizing"]) for e in entries]
+    largest = max(sizings, key=lambda s: (SIZE_CLASSES.index(s.size_class), s.work_bytes))
+    count = len(sizings)
+    reason = largest.reason if count == 1 else f"{count} index rebuilds; largest {largest.reason}"
+    return Sizing(
+        size_class=largest.size_class,
+        work_bytes=sum(s.work_bytes for s in sizings),
+        est_seconds=sum(s.est_seconds for s in sizings),
+        reason=reason,
+        disk_bytes=max(s.disk_bytes for s in sizings),
+        backfill=any(s.backfill for s in sizings),
+    )
+
+
+def _table_task(
+    table: TableInfo, entries: list[dict[str, Any]], *, turn_off: bool, restore: str | None
+) -> NewTask:
+    entries = sorted(entries, key=lambda e: e["sizing"]["work_bytes"], reverse=True)
+    sizing = _table_sizing(entries)
+    count = len(entries)
+    spec = _table_spec(table) | {
+        "action": ACTION_REBUILD_TABLE,
+        "indexes": entries,
+        "auto_stats": {"turn_off": turn_off, "restore": restore if turn_off else None},
         "sizing": sizing.to_json(),
     }
     return NewTask(
         kind=KIND,
-        name=f"rebuild {sql.display_ident(index.name)} on {table.display}",
+        name=f"rebuild {count} {'index' if count == 1 else 'indexes'} on {table.display}",
         size_class=sizing.size_class,
         resource_keys=(f"table:{table.table_id}",),
         spec=spec,
         priority=sizing.work_bytes,
-    )
-
-
-def _stats_task(table: TableInfo, action: str, restore: str, priority: int) -> NewTask:
-    verb = "statistics off" if action == ACTION_STATS_OFF else "restore statistics"
-    sizing = Sizing(size_class="small", work_bytes=0, est_seconds=1, reason="table setting change")
-    return NewTask(
-        kind=KIND,
-        name=f"{verb} on {table.display}",
-        size_class="small",
-        resource_keys=(f"table:{table.table_id}",),
-        spec=_table_spec(table)
-        | {"action": action, "restore": restore, "sizing": sizing.to_json()},
-        priority=priority,
     )
 
 
@@ -320,7 +336,7 @@ def plan(
     database = next(iter(catalog.tables.values())).database if catalog.tables else ""
     result = Plan(database=database)
 
-    per_table: dict[int, list[NewTask]] = {}
+    per_table: dict[int, list[dict[str, Any]]] = {}
     for index in catalog.indexes:
         table = catalog.tables.get(index.table_id)
         if index.is_primary or table is None:
@@ -333,7 +349,7 @@ def plan(
             continue
         hinted = (table.name, index.name) in catalog.hinted
         per_table.setdefault(table.table_id, []).append(
-            _rebuild_task(table, index, hinted=hinted, rates=rates, thresholds=thresholds)
+            _index_entry(table, index, hinted=hinted, rates=rates, thresholds=thresholds)
         )
 
     for table_id in per_table:
@@ -343,46 +359,28 @@ def plan(
                 f"{table.display} has no span statistics; it is sized as 0 bytes."
             )
 
-    # Largest table first, and largest rebuild first within a table.
-    def table_work(tid: int) -> int:
-        return max(t.priority for t in per_table[tid])
-
-    for table_id in sorted(per_table, key=table_work, reverse=True):
+    tasks = []
+    for table_id, entries in per_table.items():
         table = catalog.tables[table_id]
-        rebuilds = sorted(per_table[table_id], key=lambda t: t.priority, reverse=True)
         big = size_class(table.live_bytes or 0, thresholds) in ("large", "huge")
-        graph = big and len(rebuilds) >= 2
-        if graph and not catalog.cluster_auto_stats:
-            graph = False
+        turn_off = big and len(entries) >= 2
+        if turn_off and not catalog.cluster_auto_stats:
+            turn_off = False
             if not any("cluster" in n for n in result.notes):
                 result.notes.append(
-                    "Automatic statistics are off for the cluster; no statistics graph is needed."
+                    "Automatic statistics are off for the cluster; no table needs to turn them off."
                 )
-        elif graph and table.auto_stats == "false":
-            graph = False
+        elif turn_off and table.auto_stats == "false":
+            turn_off = False
             result.notes.append(
                 f"Automatic statistics are already off for {table.display}; "
-                "its rebuilds run without a statistics graph."
+                "its rebuilds leave the setting untouched."
             )
-        if not graph:
-            result.tasks.extend(rebuilds)
-            continue
-
         restore = "reset" if table.auto_stats is None else table.auto_stats
-        top = table_work(table_id) + 1
-        off_at = len(result.tasks)
-        result.tasks.append(_stats_task(table, ACTION_STATS_OFF, restore, top))
-        rebuild_at = []
-        for task in rebuilds:
-            task.spec["stats_graph"] = True
-            rebuild_at.append(len(result.tasks))
-            result.tasks.append(task)
-        restore_at = len(result.tasks)
-        result.tasks.append(_stats_task(table, ACTION_STATS_RESTORE, restore, top))
-        for i in rebuild_at:
-            result.edges.append((i, off_at))
-            result.edges.append((restore_at, i))
+        tasks.append(_table_task(table, entries, turn_off=turn_off, restore=restore))
 
+    # Largest table first.
+    result.tasks = sorted(tasks, key=lambda t: t.priority, reverse=True)
     return result
 
 
@@ -414,58 +412,63 @@ def _duration(seconds: int) -> str:
     return f"{hours}h {m:02d}m"
 
 
-def _flags(spec: Mapping[str, Any]) -> list[str]:
-    index = spec.get("index")
+def _flags(entry: Mapping[str, Any]) -> list[str]:
+    index = entry["index"]
     flags = []
-    if index:
-        if index["hinted_by_app"]:
-            flags.append("hinted")
-        if index["unique"]:
-            flags.append("unique")
-        if index["partial"]:
-            flags.append("partial")
-        if index["inverted"]:
-            flags.append("inverted")
-        if index["sharded"]:
-            flags.append("hash-sharded")
-        if index["visibility"] == 0:
-            flags.append("not visible")
-        elif index["visibility"] < 1:
-            flags.append(f"visibility {index['visibility']:.2f}")
-    if not spec["has_stats"]:
-        flags.append("no statistics")
+    if index["hinted_by_app"]:
+        flags.append("hinted")
+    if index["unique"]:
+        flags.append("unique")
+    if index["partial"]:
+        flags.append("partial")
+    if index["inverted"]:
+        flags.append("inverted")
+    if index["sharded"]:
+        flags.append("hash-sharded")
+    if index["visibility"] == 0:
+        flags.append("not visible")
+    elif index["visibility"] < 1:
+        flags.append(f"visibility {index['visibility']:.2f}")
     return flags
 
 
 def render_plan(plan: Plan) -> str:
-    """The dry-run plan an operator approves: every task in order, with its size class,
-    work, flags and estimated time."""
-    tables = {t.spec["table_id"] for t in plan.tasks}
+    """The dry-run plan an operator approves: every table task in order, with its size
+    class, work and estimated time, and under it the steps it runs: auto stats off,
+    each index with its flags, and the restore."""
+    indexes = sum(len(t.spec["indexes"]) for t in plan.tasks)
     total_work = sum(t.spec["sizing"]["work_bytes"] for t in plan.tasks)
     total_seconds = sum(t.spec["sizing"]["est_seconds"] for t in plan.tasks)
     lines = [
-        f"Index rebuild plan for {plan.database}: {len(plan.tasks)} tasks on "
-        f"{len(tables)} tables, {human_bytes(total_work)} of work, "
+        f"Index rebuild plan for {plan.database}: {indexes} indexes on "
+        f"{len(plan.tasks)} tables, {human_bytes(total_work)} of work, "
         f"about {_duration(total_seconds)} if run one at a time.",
         "",
     ]
     order = ordered(plan)
     width = len(str(len(order)))
+    pad = " " * (width + 2)
     for n, i in enumerate(order, start=1):
         task = plan.tasks[i]
         spec = task.spec
         sizing = spec["sizing"]
-        if spec["action"] == ACTION_REBUILD:
-            detail = f"{human_bytes(sizing['work_bytes'])}  ~{_duration(sizing['est_seconds'])}"
-            flags = _flags(spec)
+        head = f"{human_bytes(sizing['work_bytes'])}  ~{_duration(sizing['est_seconds'])}"
+        if not spec["has_stats"]:
+            head += "  [no statistics]"
+        lines.append(f"{n:>{width}}. {task.size_class:<6}  {task.name}  {head}")
+        stats = spec["auto_stats"]
+        if stats["turn_off"]:
+            lines.append(f"{pad}- auto stats off for the table")
+        for entry in spec["indexes"]:
+            s = entry["sizing"]
+            detail = f"{human_bytes(s['work_bytes'])}  ~{_duration(s['est_seconds'])}"
+            flags = _flags(entry)
             if flags:
                 detail += "  [" + ", ".join(flags) + "]"
-        elif spec["action"] == ACTION_STATS_OFF:
-            detail = "table setting, ~1s"
-        else:
-            form = "RESET" if spec["restore"] == "reset" else f"= {spec['restore']}"
-            detail = f"{AUTO_STATS_OPTION} {form}, ~1s"
-        lines.append(f"{n:>{width}}. {task.size_class:<6}  {task.name}  {detail}")
+            lines.append(f"{pad}- {sql.display_ident(entry['index']['name'])}  {detail}")
+        if stats["turn_off"]:
+            form = "RESET" if stats["restore"] == "reset" else f"= {stats['restore']}"
+            lines.append(f"{pad}- restore auto stats: {AUTO_STATS_OPTION} {form}")
     for heading, items in (("Warnings", plan.warnings), ("Notes", plan.notes)):
         if items:
             lines += ["", f"{heading}:"] + [f"- {item}" for item in items]

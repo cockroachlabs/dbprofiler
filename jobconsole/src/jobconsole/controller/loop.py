@@ -47,7 +47,7 @@ from jobconsole.controller.lanes import LANE_ORDER, Lanes
 from jobconsole.health import metrics
 from jobconsole.health.metrics import Snapshot
 from jobconsole.health.rules import HealthRules, Verdict
-from jobconsole.processors.base import Executor, StepError, StepResult
+from jobconsole.processors.base import Executor, RestoreIncomplete, StepError, StepResult
 from jobconsole.sizing import Sizing
 
 log = logging.getLogger(__name__)
@@ -181,10 +181,13 @@ class Controller:
 
         self._inflight: dict[UUID, tuple[str, Future[StepResult]]] = {}
         self._holds: dict[UUID, float | None] = {}  # task -> when its green window began
-        # Tasks past their heavy work: a step that asks for a health window has finished
-        # its build, so the task gives back its lane slot (keeping its resource keys and
-        # its disk) and runs its remaining light steps without one.
+        # Tasks past their heavy work: a step that says release_slot has finished the
+        # task's last build, so the task gives back its lane slot (keeping its resource
+        # keys and its disk) and runs its remaining light steps without one.
         self._slot_free: set[UUID] = set()
+        # The step whose job each in-flight task has had recorded: a task with several
+        # builds starts a new job in each.
+        self._jobs_seen: dict[UUID, str] = {}
         self._step_errors: dict[UUID, int] = {}
         self._waiting: dict[UUID, tuple[str, ...]] = {}
         self._ramp_started: dict[UUID, float] = {}  # backfill task -> when it was admitted
@@ -306,7 +309,7 @@ class Controller:
 
     def _seed(self, events: Sequence[model.Event], tasks: Iterable[model.Task]) -> None:
         """Rebuild what a restart lost from the event log: health pause counts, and
-        which running tasks are past their heavy work or still waiting out a window.
+        which running tasks gave back their lane slot or are still waiting out a window.
         A window that was under way starts again: never skipped, at worst repeated."""
         self._pause_counts = {}
         last: dict[UUID, str] = {}
@@ -315,7 +318,7 @@ class Controller:
             if e.task_id is None:
                 continue
             last[e.task_id] = e.kind
-            if e.kind == "held_for_health_window":
+            if e.kind == "held_for_health_window" and e.detail.get("release_slot"):
                 windowed.add(e.task_id)
             if e.kind == "task_paused" and e.detail.get("by") == "health":
                 self._pause_counts[e.task_id] = self._pause_counts.get(e.task_id, 0) + 1
@@ -433,21 +436,31 @@ class Controller:
             self._slot_free.discard(task.id)
             return
         c.set_task_step(task.id, following[0], jobs)
+        if result.release_slot:
+            self._slot_free.add(task.id)
         if result.hold_for_health_window:
             self._holds[task.id] = None
-            self._slot_free.add(task.id)
             self._event(
                 task,
                 "held_for_health_window",
-                {"next_step": following[0], "seconds": self.policy.health_window_seconds},
+                {
+                    "next_step": following[0],
+                    "seconds": self.policy.health_window_seconds,
+                    "release_slot": task.id in self._slot_free,
+                },
             )
 
     def _fail(self, task: model.Task, error: str, step: str | None) -> None:
+        """Fail a task, and if it had started, put back at once what it changed (a
+        hidden index, a table's statistics setting): nothing else will run on its
+        table until a person looks, so nothing should be left changed meanwhile."""
         self.control.fail_task(task.id, error)
         self._event(task, "failed", {"step": step, "error": error})
         self._alert(f"Task {task.name} failed: {error}")
         self._holds.pop(task.id, None)
         self._slot_free.discard(task.id)
+        if task.state in model.HOLDING_STATES:
+            self._restore([task])
 
     # --- operator requests -------------------------------------------------------------
 
@@ -580,18 +593,10 @@ class Controller:
 
     @staticmethod
     def _to_restore(tasks: Sequence[model.Task]) -> list[model.Task]:
-        """Tasks whose changes may still alter behaviour: those in flight or failed, and
-        finished ones on a table where work is still unfinished (a statistics setting
-        turned off before rebuilds that have not all run)."""
-        open_keys = {
-            k for t in tasks if t.state not in model.FINISHED_STATES for k in t.resource_keys
-        }
-        return [
-            t
-            for t in tasks
-            if t.state in ("running", "paused", "failed")
-            or (t.state == "succeeded" and open_keys & set(t.resource_keys))
-        ]
+        """Tasks whose changes may still alter behaviour: those in flight, and failed
+        ones (restored when they failed; tried again in case that did not finish). A
+        succeeded table task put its own statistics setting back as its last step."""
+        return [t for t in tasks if t.state in ("running", "paused", "failed")]
 
     def _restore(self, tasks: Iterable[model.Task]) -> list[str]:
         done: list[str] = []
@@ -601,10 +606,17 @@ class Controller:
                 continue
             try:
                 notes = ex.restore(t.spec)
+            except RestoreIncomplete as e:
+                # Its words are the console's own, so they may be shown.
+                self._event(t, "restore_failed", {"error": _error_kind(e), "left": list(e.left)})
+                self._alert(f"Could not put back {', '.join(e.left)} on {t.name}; check it by hand")
+                done.extend(e.restored)
+                continue
             except Exception as e:  # noqa: BLE001 - one failure must not stop the others
                 self._event(t, "restore_failed", {"error": _error_kind(e)})
                 self._alert(f"Could not restore {t.name} ({_error_kind(e)}); check it by hand")
                 continue
+            self._event(t, "restored", {"notes": list(notes)})
             done.extend(notes)
         return done
 
@@ -721,10 +733,18 @@ class Controller:
         return queued
 
     def _record_jobs(self, tasks: Iterable[model.Task]) -> None:
-        """Learn the job a blocking step started, while it still blocks."""
+        """Learn the job a blocking step started, while it still blocks. Asked once per
+        tick until the step's job shows up, then not again for that step."""
         for t in tasks:
-            if t.id in self._inflight and t.state == "running" and not t.crdb_job_ids:
-                self._jobs(t)
+            inflight = self._inflight.get(t.id)
+            if inflight is None or t.state != "running":
+                self._jobs_seen.pop(t.id, None)
+                continue
+            step = inflight[0]
+            if self._jobs_seen.get(t.id) == step:
+                continue
+            if self._jobs(t):
+                self._jobs_seen[t.id] = step
 
     def _advance(self, tasks: Iterable[model.Task], verdict: Verdict, now: float) -> None:
         for t in tasks:

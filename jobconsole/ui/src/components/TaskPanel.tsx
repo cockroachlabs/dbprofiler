@@ -1,5 +1,6 @@
 import { taskActions } from "../lib/actions";
 import { bytes, clock, duration } from "../lib/format";
+import { stepLabel } from "../lib/tableTask";
 import type { Role, Task } from "../types";
 
 export function TaskTable({
@@ -52,7 +53,7 @@ export function TaskTable({
                     <span className="muted"> → {t.desired_state}</span>
                   )}
                 </td>
-                <td>{t.current_step ?? ""}</td>
+                <td>{stepLabel(t)}</td>
                 <td className="num">{t.started_at ? clock(t.started_at) : ""}</td>
                 <td className="num">{t.spec.sizing ? duration(t.spec.sizing.est_seconds) : ""}</td>
                 <td className="num">{t.spec.sizing?.disk_bytes ? bytes(t.spec.sizing.disk_bytes) : ""}</td>

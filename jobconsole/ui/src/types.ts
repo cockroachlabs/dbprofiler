@@ -69,6 +69,20 @@ export interface Sizing {
   backfill?: boolean;
 }
 
+// One index of a table task, in the order the task rebuilds them.
+export interface IndexEntry {
+  index: { name: string; visibility: number } & Record<string, unknown>;
+  sizing?: Sizing;
+}
+
+export interface TaskSpec extends Record<string, unknown> {
+  action?: string;
+  table?: string;
+  sizing?: Sizing;
+  indexes?: IndexEntry[];
+  auto_stats?: { turn_off: boolean; restore: "reset" | "true" | "false" | null };
+}
+
 export interface Task {
   id: string;
   run_id: string;
@@ -82,7 +96,7 @@ export interface Task {
   crdb_job_ids: number[];
   resource_keys: string[];
   priority: number;
-  spec: { action?: string; sizing?: Sizing } & Record<string, unknown>;
+  spec: TaskSpec;
   started_at: string | null;
   finished_at: string | null;
 }

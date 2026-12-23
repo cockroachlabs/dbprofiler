@@ -5,14 +5,28 @@ export const T0 = Date.parse("2026-12-22T12:00:00Z");
 export const at = (seconds: number) => new Date(T0 + seconds * 1000).toISOString();
 
 let n = 0;
-export function task(p: Partial<Task> & { est?: number; action?: string } = {}): Task {
+// A table task. `indexes` names its indexes (one by default), with `est` split evenly
+// between them unless `indexEst` gives each its own estimate; `turnOff` adds the
+// auto-stats steps around them.
+export function task(
+  p: Partial<Task> & {
+    est?: number;
+    indexes?: string[];
+    indexEst?: number[];
+    turnOff?: boolean;
+    restore?: "reset" | "true";
+  } = {},
+): Task {
   n += 1;
   const size: SizeClass = p.size_class ?? "large";
-  const { est, action, ...rest } = p;
+  const { est, indexes, indexEst, turnOff, restore, ...rest } = p;
+  const names = indexes ?? [`idx${n}`];
+  const total = est ?? 100;
+  const each = indexEst ?? names.map(() => total / names.length);
   return {
     id: `t${n}`,
     run_id: "r1",
-    name: `rebuild idx${n} on app.public.t`,
+    name: `rebuild ${names.length} index${names.length === 1 ? "" : "es"} on app.public.t${n}`,
     kind: "index_rebuild",
     size_class: size,
     state: "pending" as TaskState,
@@ -20,11 +34,17 @@ export function task(p: Partial<Task> & { est?: number; action?: string } = {}):
     current_step: null,
     attempts: 0,
     crdb_job_ids: [],
-    resource_keys: ["table:1"],
+    resource_keys: [`table:${n}`],
     priority: 0,
     spec: {
-      action: action ?? "rebuild_index",
-      sizing: { size_class: size, work_bytes: 1, est_seconds: est ?? 100, reason: "r" },
+      action: "rebuild_table",
+      table: `app.public.t${n}`,
+      indexes: names.map((name, i) => ({
+        index: { name, visibility: 1 },
+        sizing: { size_class: size, work_bytes: 1, est_seconds: each[i], reason: "r" },
+      })),
+      auto_stats: turnOff ? { turn_off: true, restore: restore ?? "reset" } : { turn_off: false, restore: null },
+      sizing: { size_class: size, work_bytes: 1, est_seconds: total, reason: "r" },
     },
     started_at: null,
     finished_at: null,

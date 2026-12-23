@@ -121,6 +121,9 @@ rect.task.state-paused { fill: url(#hatch); }
 .hatch-line { stroke: var(--text-primary); stroke-width: 1.5; opacity: 0.5; }
 rect.task.state-succeeded, rect.task.state-skipped { fill: var(--done); }
 rect.task.state-failed, rect.task.state-cancelled { fill: var(--critical); }
+.segments { pointer-events: none; }
+rect.index-done { fill: var(--done); }
+line.index-boundary { stroke: var(--surface-1); stroke-width: 1.5; }
 rect.task.estimated { fill: transparent; stroke: var(--text-secondary); stroke-dasharray: 3 2; }
 rect.task.selected { stroke: var(--text-primary); stroke-width: 2; }
 rect.task:focus-visible { outline: none; stroke: var(--text-primary); stroke-width: 2; }
@@ -136,6 +139,11 @@ line.now { stroke: var(--text-primary); stroke-dasharray: 4 3; }
 .swatch.state-succeeded { background: var(--done); }
 .swatch.state-failed { background: var(--critical); }
 .swatch.estimated { border: 1px dashed var(--text-secondary); }
+.swatch.boundary-swatch { background: linear-gradient(90deg, var(--series-1) 0 45%, var(--surface-1) 45% 55%, var(--series-1) 55%); }
+.restore-warnings { padding: 10px 14px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border); border-left: 6px solid var(--critical); }
+.restore-warnings h2 { margin: 0 0 6px; font-size: 14px; color: var(--critical); }
+.restore-warnings ul { margin: 0; padding-left: 18px; }
+.restore-warnings code { display: block; margin: 2px 0 6px; user-select: all; }
 .swatch.now-swatch { border-left: 2px dashed var(--text-primary); border-radius: 0; width: 0; }
 
 .section-head { display: flex; align-items: center; justify-content: space-between; }

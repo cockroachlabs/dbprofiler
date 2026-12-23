@@ -161,7 +161,10 @@ across nodes and one big file loads on one node.
   be stale. The planner never runs `count(*)`.
 - Hinted indexes from statement statistics.
 - Backup schedules from `SHOW SCHEDULES`, as blackout windows.
-- One task per index, resource key `table:<id>`, largest first within each lane.
+- One task per table, resource key `table:<id>`, largest table first within each lane. The task
+  rebuilds the table's secondary indexes one after another, largest first, and runs in the
+  lane of its largest index. Its sizing is the sum of the rebuilds' work and time; its extra
+  disk is the largest index, because each old index is dropped before the next build starts.
 
 ### Statistics during rebuilds
 
@@ -173,17 +176,29 @@ earlier still gets its first automatic refresh after the setting is turned off; 
 already has automatic statistics does not. Statistics are kept per column, and a rebuilt index has the same
 columns, so existing statistics stay valid and the swap need not wait.
 
-For a large or huge table with two or more indexes, the planner emits a small graph:
+For a large or huge table with two or more indexes, the table's task wraps its rebuilds:
 
 1. Record the table's current setting, then turn automatic statistics off for that table.
 2. Rebuild each index (each swaps and drops its old copy as soon as it is verified).
 3. Restore the recorded setting exactly (`RESET`, or the explicit value). Optionally run one
    `CREATE STATISTICS` if statistics were already stale.
 
-The restore also runs on stop or cancel. If automatic statistics are already off for the table
-or the cluster, steps 1 and 3 are skipped. Small tables skip the graph.
+All three are steps of the one table task, in one lane slot, so no separate tasks or edges are
+needed. The restore also runs on stop, cancel, and when the task fails. If automatic
+statistics are already off for the table or the cluster, steps 1 and 3 are left out and the
+setting is never touched. Small tables and tables with one index leave them out too.
 
-### Executor: steps per index
+### Executor: steps of a table task
+
+A table task's steps are `stats_off` (when planned), then for the n-th index the six steps
+below named `<n>:<step>`, then `stats_restore`. Each index's steps run to the end before the
+next index starts. If a step of one index fails, the whole table task fails: the loop at once
+makes any hidden original visible again and puts the auto-stats setting back. Indexes already
+rebuilt stay rebuilt, and the rest wait for a person. If a restore cannot finish, the UI warns
+which table may still have automatic statistics off and shows the statement that puts the
+recorded setting back.
+
+Rebuilding one index:
 
 1. **Check.** The index still exists with the same definition, no other schema change is
    running on the table, and every store has enough free disk.
@@ -243,9 +258,11 @@ medium 4, small 8. After 10 minutes at green with clear headroom, add one slot t
 the most queued work. On pause, halve the lanes and pause huge tasks first, then large; let
 small tasks finish.
 
-A task waiting out a health window (after hiding or swapping an index) runs no build, so it
-gives back its lane slot while it waits. It keeps its table, so nothing else starts on that table,
-and its disk bytes still count against the floor. Pausing to shed load never picks it.
+A table task keeps its lane slot through the health windows between its indexes, since another
+build follows. In the window after its last build it runs no build and has only light steps
+left, so it gives back its lane slot. It keeps its table, so nothing else starts on that table,
+and its disk bytes still count against the floor. Pausing to shed load never picks it. Pause,
+resume and cancel act on the whole table task; cancel also restores what it changed.
 
 ### Admission check per task
 
@@ -275,10 +292,13 @@ The console never changes cluster settings and never touches jobs it did not sta
 - **Charts:** QPS, P50/P99, CPU, memory, I/O overload and disk per node, with hold and pause
   lines and markers where the console paused or resumed work.
 - **Run graph:** the swim lanes drawn as one graph over time. Each lane is a track, its slots
-  are sub-tracks, tasks sit at their real times, and dependency edges cross tracks. Queued
-  tasks sit at their estimated start. The small lane draws as one band with a count. One
-  overall status above gives index rebuilds done of total, with running, paused, failed and
-  queued counts. The auto-stats table settings around them are steps, not counted.
+  are sub-tracks, and each table task is one bar at its real times, with a tick between its
+  indexes (finished indexes end where their last step finished; the rest share the bar by
+  estimate) and its finished indexes shaded while it runs. Dependency edges cross tracks.
+  Queued tasks sit at their estimated start. The small lane draws as one band with a count.
+  One overall status above gives index rebuilds done of total across the tables, with
+  running, paused, failed, queued and not-run counts. The auto-stats setting around a table's
+  rebuilds is a step, not counted. A warning lists any table the console could not put back.
   No node-by-node graph of thousands of tasks.
 - **Controls:** pause or resume a run, lane or task; hold versus pause; live lane caps and
   thresholds; approve gates; retry, skip or cancel; approve the dry-run plan.

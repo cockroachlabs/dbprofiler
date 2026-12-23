@@ -6,6 +6,15 @@ const t = task({ name: "rebuild orders_status_idx on app.public.orders" });
 const tasks = { [t.id]: t };
 
 describe("describeEvent", () => {
+  it("says what a restore put back, or what it could not", () => {
+    expect(
+      describeEvent(event("restored", 0, { notes: ["restored visibility 1.00 on a"] }, { task_id: t.id }), tasks),
+    ).toBe("Put back what rebuild orders_status_idx on app.public.orders changed: restored visibility 1.00 on a");
+    expect(
+      describeEvent(event("restore_failed", 0, { error: "RestoreIncomplete", left: ["auto stats"] }, { task_id: t.id }), tasks),
+    ).toBe("Could not put back auto stats for rebuild orders_status_idx on app.public.orders; check it by hand");
+  });
+
   it("says who did what and why", () => {
     expect(describeEvent(event("desired_state", 0, { state: "paused", reason: "batch" }, { actor: "otto" }), tasks)).toBe(
       "otto asked the run to be paused: batch",

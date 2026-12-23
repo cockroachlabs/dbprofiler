@@ -45,6 +45,10 @@ export function describeEvent(e: RunEvent, tasks: Record<string, Task>): string 
       return `${subject} failed${why(d.error)}`;
     case "held_for_health_window":
       return `${subject} waits out a health window before ${s(d.next_step)}`;
+    case "restored":
+      return `Put back what ${subject} changed${(d.notes as string[] | undefined)?.length ? `: ${(d.notes as string[]).join("; ")}` : ""}`;
+    case "restore_failed":
+      return `Could not put back ${(d.left as string[] | undefined)?.join(", ") ?? "what it changed"} for ${subject}; check it by hand`;
     case "manual_action":
       return `Manual action needed for ${subject}${why(d.action)}`;
     case "lane_grown":

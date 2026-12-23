@@ -14,6 +14,7 @@ from jobconsole.controller.lanes import Lanes
 from jobconsole.health.metrics import NodeSample, Snapshot, StoreSample
 from jobconsole.health.rules import Finding, Verdict
 from jobconsole.processors.base import StepError, StepResult
+from jobconsole.processors.index_rebuild.executor import RestoreIncomplete
 from jobconsole.sizing import GB, Sizing
 
 PLANTED = "postgresql://example-user:example-password@db.invalid:26257/example-db"
@@ -244,6 +245,7 @@ class FakeExecutor:
         self.calls: list[tuple[str, str]] = []
         self.jobs: dict[str, tuple[int, ...]] = {}
         self.restored: list[str] = []
+        self.restore_left: dict[str, tuple[str, ...]] = {}
 
     def steps(self, spec):
         return tuple(spec.get("steps", ("check", "work")))
@@ -263,6 +265,9 @@ class FakeExecutor:
 
     def restore(self, spec):
         self.restored.append(spec["name"])
+        left = self.restore_left.get(spec["name"])
+        if left:
+            raise RestoreIncomplete(left, ())
         return [f"restored {spec['name']}"]
 
 
@@ -527,6 +532,20 @@ def test_a_blocking_step_has_its_job_recorded_from_running_jobs():
     assert w.control.task(tid).crdb_job_ids == (77,)
 
 
+def test_each_blocking_step_of_a_task_has_its_own_job_recorded():
+    runner = HeldRunner()
+    w = World(submit=runner)
+    tid = w.control.add(_new("a", steps=("1:create_copy", "2:create_copy")))
+    w.executor.jobs["a"] = (77,)
+    w.tick(2)
+    assert w.control.task(tid).crdb_job_ids == (77,)
+    runner.release_all()  # the first build ends; the second starts and blocks
+    w.executor.jobs["a"] = (78,)
+    w.tick(2)
+    assert w.control.task(tid).current_step == "2:create_copy"
+    assert w.control.task(tid).crdb_job_ids == (77, 78)
+
+
 def test_a_step_that_is_not_done_yet_runs_again():
     w = World()
     tid = w.control.add(_new("a", steps=("check",)))
@@ -553,10 +572,39 @@ def test_hold_for_health_window_keeps_the_next_step_back_for_one_green_window():
     assert "held_for_health_window" in w.control.kinds(tid)
 
 
-def _windowed(w, name, keys=None, size_class="small"):
+def _windowed(w, name, keys=None, size_class="small", release=True):
     tid = w.control.add(_new(name, size_class=size_class, keys=keys, steps=("hide_old", "swap")))
-    w.executor.script[(name, "hide_old")] = [StepResult(done=True, hold_for_health_window=True)]
+    w.executor.script[(name, "hide_old")] = [
+        StepResult(done=True, hold_for_health_window=True, release_slot=release)
+    ]
     return tid
+
+
+def test_a_window_between_two_builds_of_one_table_keeps_the_lane_slot():
+    one_slot = Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2})  # small starts at 1
+    w = World(lanes=one_slot, policy=lp.LoopPolicy(health_window_seconds=300))
+    a = _windowed(w, "a", release=False)
+    b = w.control.add(_new("b", steps=("check",)))
+    w.tick(2)
+    assert w.control.task(a).current_step == "swap"
+    assert "held_for_health_window" in w.control.kinds(a)
+    assert w.control.task(b).state == "pending"  # a keeps its slot through the window
+    w.tick(32)
+    assert w.control.task(a).state == "succeeded"
+    w.tick(2)
+    assert w.control.task(b).state == "succeeded"
+
+
+def test_a_restarted_controller_keeps_a_slot_that_was_not_given_back():
+    one_slot = Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2})
+    w = World(lanes=one_slot, policy=lp.LoopPolicy(health_window_seconds=300))
+    a = _windowed(w, "a", release=False)
+    w.tick(2)
+    w.controller = w.make(lanes=Lanes({"huge": 1, "large": 2, "medium": 4, "small": 2}))
+    b = w.control.add(_new("b", steps=("check",)))
+    w.tick(3)
+    assert w.control.task(a).state == "running"
+    assert w.control.task(b).state == "pending"
 
 
 def test_a_task_waiting_its_health_window_gives_back_its_lane_slot_but_keeps_its_table():
@@ -639,6 +687,40 @@ def test_a_step_error_fails_the_task_with_its_reason():
     assert w.control.task(tid).state == "failed"
     assert w.control.errors[tid] == "check: the definition changed"
     assert any("the definition changed" in a for a in w.alerts)
+
+
+def test_a_failed_task_puts_back_what_it_changed_at_once():
+    w = World()
+    tid = w.control.add(_new("a", steps=("stats_off", "1:check", "stats_restore")))
+    w.executor.script[("a", "1:check")] = [StepError("1:check: the definition changed")]
+    w.tick(4)
+    assert w.control.task(tid).state == "failed"
+    assert w.executor.restored == ["a"]
+    restored = [e for e in w.control.events if e.kind == "restored"]
+    assert restored[0].task_id == tid
+    assert restored[0].detail == {"notes": ["restored a"]}
+    assert ("a", "stats_restore") not in w.executor.calls
+
+
+def test_a_task_that_fails_before_it_starts_restores_nothing():
+    w = World()
+    bad = _new("a")
+    bad.spec.pop("sizing")
+    w.control.add(bad)
+    w.tick()
+    assert w.executor.restored == []
+
+
+def test_a_restore_that_leaves_something_changed_names_it_in_the_event_and_alert():
+    w = World()
+    tid = w.control.add(_new("a"))
+    w.executor.script[("a", "check")] = [StepError("check: renamed outside the console")]
+    w.executor.restore_left["a"] = ("auto stats",)
+    w.tick(3)
+    failed = [e for e in w.control.events if e.kind == "restore_failed"]
+    assert failed[0].task_id == tid
+    assert failed[0].detail == {"error": "RestoreIncomplete", "left": ["auto stats"]}
+    assert any("auto stats" in a and "a" in a for a in w.alerts)
 
 
 def test_an_unexpected_error_is_retried_then_fails_without_its_text():
@@ -789,18 +871,18 @@ def test_the_stop_level_stops_at_once_and_the_controller_then_waits():
     assert w.control.task(late).state == "pending"
 
 
-def test_stop_restores_only_tables_still_in_flight():
+def test_stop_restores_only_tasks_in_flight_or_failed():
     w = World(submit=HeldRunner())
     done = w.control.add(_new("done", keys=("table:1",)))
-    off = w.control.add(_new("off", keys=("table:2",)))
-    rebuild = w.control.add(_new("rebuild", keys=("table:2",)))
+    broken = w.control.add(_new("broken", keys=("table:2",)))
+    rebuild = w.control.add(_new("rebuild", keys=("table:3",)))
     w.control.set_task_state(done, "succeeded")
-    w.control.set_task_state(off, "succeeded")
+    w.control.set_task_state(broken, "failed")
     w.tick()  # rebuild starts
     assert w.control.task(rebuild).state == "running"
     w.controller.stop("operator asked")
-    # The statistics setting turned off on table 2 is put back; table 1 is finished.
-    assert sorted(w.executor.restored) == ["off", "rebuild"]
+    # A finished table task put its own setting back; a failed one is tried again.
+    assert sorted(w.executor.restored) == ["broken", "rebuild"]
 
 
 def test_a_job_that_cannot_be_paused_is_reported_without_server_text():

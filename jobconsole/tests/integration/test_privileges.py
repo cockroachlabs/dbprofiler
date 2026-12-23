@@ -178,7 +178,10 @@ def test_a_user_with_the_documented_privileges_runs_a_full_rebuild(target, conn)
     with connect() as c:
         plan = planner.plan(planner.read_catalog(c), thresholds=TINY)
         before = _indexes(c)
-    assert len(plan.tasks) == 8  # per table: statistics off, two rebuilds, restore
+    # One task per table, each turning auto stats off around its two rebuilds.
+    assert len(plan.tasks) == 2
+    assert all(len(t.spec["indexes"]) == 2 for t in plan.tasks)
+    assert all(t.spec["auto_stats"]["turn_off"] for t in plan.tasks)
 
     cluster = store.create_cluster(conn, name=f"c-{uuid.uuid4().hex[:8]}", conn_secret_ref="ref")
     store.set_cluster_profile(conn, cluster, report.profile)

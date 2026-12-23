@@ -1,7 +1,12 @@
-"""Index-rebuild executor: the steps that rebuild one index, and the two table-setting
-tasks of the statistics graph.
+"""Index-rebuild executor: the steps of one table task.
 
-A rebuild is six steps, each its own function and each safe to run again:
+A table task rebuilds the table's indexes one after another. Its steps are named
+"<n>:<step>" for the n-th index (from 1), with "stats_off" before them and
+"stats_restore" after them when the plan turns the table's automatic statistics off:
+
+    stats_off, 1:check, 1:create_copy, ... 1:drop_old, 2:check, ... stats_restore
+
+Rebuilding one index is six steps, each its own function and each safe to run again:
 
 1. check        the index is as planned, nothing else is changing the table, disk is free
 2. create_copy  CREATE INDEX <name>__rb with the same definition and visibility
@@ -25,27 +30,18 @@ from __future__ import annotations
 import enum
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import psycopg
 
 from jobconsole import sql
-from jobconsole.processors.base import StepError, StepResult
-from jobconsole.processors.index_rebuild.planner import (
-    ACTION_REBUILD,
-    ACTION_STATS_OFF,
-    ACTION_STATS_RESTORE,
-    AUTO_STATS_OPTION,
-    KIND,
-)
+from jobconsole.processors.base import RestoreIncomplete, StepError, StepResult
+from jobconsole.processors.index_rebuild.planner import AUTO_STATS_OPTION, KIND
 
 REBUILD_STEPS = ("check", "create_copy", "verify", "hide_old", "swap", "drop_old")
-STEPS = {
-    ACTION_REBUILD: REBUILD_STEPS,
-    ACTION_STATS_OFF: (ACTION_STATS_OFF,),
-    ACTION_STATS_RESTORE: (ACTION_STATS_RESTORE,),
-}
+STATS_OFF = "stats_off"
+STATS_RESTORE = "stats_restore"
 # Job states after which a job will not change again.
 FINISHED_JOB_STATES = ("succeeded", "failed", "canceled", "revert-failed")
 SWAP_ATTEMPTS = 8
@@ -73,6 +69,33 @@ class Observed:
     original: IndexRow | None  # the index with the planned ID, under whatever name
     current: IndexRow | None  # the copy: <name>__rb before the swap, <name> after
     other_changes: tuple[str, ...]  # schema changes on the table that are not ours
+
+
+def step_name(n: int, step: str) -> str:
+    """The name of a rebuild step of the n-th index of a table task (from 1)."""
+    return f"{n}:{step}"
+
+
+def parse_step(step: str) -> tuple[int | None, str]:
+    """(index number, rebuild step) for "<n>:<step>"; (None, step) for a table step."""
+    number, sep, name = step.partition(":")
+    if not sep:
+        return None, step
+    if not number.isdigit():
+        raise ValueError(f"not a step name: {step!r}")
+    return int(number), name
+
+
+def index_view(spec: Mapping[str, Any], n: int) -> dict[str, Any]:
+    """What the rebuild steps of the n-th index read: the table's fields, plus that
+    index, its copy name and its old name."""
+    table = {k: v for k, v in spec.items() if k not in ("indexes", "auto_stats", "sizing")}
+    entry = spec["indexes"][n - 1]
+    return table | {
+        "index": entry["index"],
+        "copy_name": entry["copy_name"],
+        "old_name": entry["old_name"],
+    }
 
 
 def _index_rows(rows: Sequence[Sequence[Any]]) -> list[IndexRow]:
@@ -147,31 +170,65 @@ class IndexRebuildExecutor:
     # --- the protocol ----------------------------------------------------------------
 
     def steps(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
-        return STEPS[spec["action"]]
+        rebuilds = tuple(
+            step_name(n, step) for n in range(1, len(spec["indexes"]) + 1) for step in REBUILD_STEPS
+        )
+        if spec["auto_stats"]["turn_off"]:
+            return (STATS_OFF, *rebuilds, STATS_RESTORE)
+        return rebuilds
 
     def run_step(self, spec: Mapping[str, Any], step: str) -> StepResult:
         if step not in self.steps(spec):
-            raise ValueError(f"{spec['action']} has no step {step!r}")
+            raise ValueError(f"{spec['table']} has no step {step!r}")
+        n, name = parse_step(step)
         with self._connect() as conn:
             self._check_database(conn, spec)
-            return getattr(self, f"_{step}")(conn, spec)
+            if n is None:
+                return getattr(self, f"_{name}")(conn, spec)
+            view = index_view(spec, n)
+            result: StepResult = getattr(self, f"_{name}")(conn, view)
+            last = n == len(spec["indexes"])
+            return replace(
+                result,
+                note=f"{sql.display_ident(view['index']['name'])}: {result.note}",
+                # Past the table's last build, the rest is light: give back the slot.
+                release_slot=result.hold_for_health_window and last,
+            )
 
     def running_jobs(self, spec: Mapping[str, Any]) -> tuple[int, ...]:
-        """IDs of the unfinished schema-change jobs building this task's copy."""
-        if spec["action"] != ACTION_REBUILD:
-            return ()
+        """IDs of the unfinished schema-change jobs building any of the table's copies."""
         with self._connect() as conn:
-            return self._copy_jobs(conn, spec, unfinished_only=True)
+            found: list[int] = []
+            for n in range(1, len(spec["indexes"]) + 1):
+                found += self._copy_jobs(conn, index_view(spec, n), unfinished_only=True)
+            return tuple(dict.fromkeys(found))
 
     def restore(self, spec: Mapping[str, Any]) -> list[str]:
-        """Undo what changes behaviour, for the stop procedure: make a hidden original
-        visible again, or put a table's statistics setting back. Returns what it did."""
+        """Undo what changes behaviour, for stop, cancel and failure: make every hidden
+        original visible again, then put the table's statistics setting back if this
+        task turned it off. Carries on past a failure, then raises RestoreIncomplete
+        naming what is left. Returns what it did."""
+        done: list[str] = []
+        left: list[str] = []
         with self._connect() as conn:
             self._check_database(conn, spec)
-            if spec["action"] == ACTION_REBUILD:
-                return self._restore_visibility(conn, spec)
-            result = self._stats_restore(conn, spec)
-            return [result.note] if result.note.startswith("restored") else []
+            for n in range(1, len(spec["indexes"]) + 1):
+                view = index_view(spec, n)
+                try:
+                    done += self._restore_visibility(conn, view)
+                except Exception:  # noqa: BLE001 - try the rest, then report
+                    left.append(f"visibility of {sql.display_ident(view['index']['name'])}")
+            if spec["auto_stats"]["turn_off"]:
+                try:
+                    result = self._stats_restore(conn, spec)
+                except Exception:  # noqa: BLE001 - reported below
+                    left.append("auto stats")
+                else:
+                    if result.note.startswith("restored"):
+                        done.append(result.note)
+        if left:
+            raise RestoreIncomplete(left, done)
+        return done
 
     # --- helpers ---------------------------------------------------------------------
 
@@ -358,15 +415,18 @@ class IndexRebuildExecutor:
     # --- restore on stop -------------------------------------------------------------
 
     def _restore_visibility(self, conn: psycopg.Connection, spec: Mapping[str, Any]) -> list[str]:
-        observed = self._observe(conn, spec)
-        original = observed.original
+        """Give the original index (found by its planned ID, under whatever name) its
+        planned visibility. An original that is gone needs nothing: dropped since the
+        plan, or already replaced by its copy."""
+        rows = _index_rows(conn.execute(sql.SQL_EXEC_TABLE_INDEXES, (spec["table_id"],)).fetchall())
+        original = next((r for r in rows if r.index_id == spec["index"]["index_id"]), None)
         wanted = float(spec["index"]["visibility"])
         if original is None or original.visibility == wanted:
             return []
         conn.execute(sql.alter_index_visibility(self._table(spec), original.name, wanted))
         return [f"restored visibility {wanted:.2f} on {original.name}"]
 
-    # --- statistics graph ------------------------------------------------------------
+    # --- automatic statistics ------------------------------------------------------------
 
     def _table_option(self, conn: psycopg.Connection, spec: Mapping[str, Any]) -> str | None:
         row = conn.execute(sql.SQL_EXEC_TABLE_OPTIONS, (spec["table_id"],)).fetchone()
@@ -379,7 +439,7 @@ class IndexRebuildExecutor:
         return StepResult(done=True, note="stats_off: automatic statistics off for the table")
 
     def _stats_restore(self, conn: psycopg.Connection, spec: Mapping[str, Any]) -> StepResult:
-        target = spec["restore"]
+        target = spec["auto_stats"]["restore"]
         current = self._table_option(conn, spec)
         if (target == "reset" and current is None) or current == target:
             return StepResult(done=True, note="stats_restore: already as it was")

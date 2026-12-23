@@ -20,18 +20,26 @@ test("an operator watches a run and steers it", async ({ page }) => {
   await expect(page.getByText(/^Other jobs: /)).toBeVisible();
   await expect(page.getByText(/^Other jobs: /)).not.toContainText("could not be read");
 
-  // Phase strip and run graph.
+  // A table left with auto stats off after a failed restore, and how to fix it.
+  const left = page.getByLabel("Left changed");
+  await expect(left).toContainText("Automatic statistics may still be off on app.public.users");
+  await expect(left).toContainText("ALTER TABLE app.public.users RESET (sql_stats_automatic_collection_enabled);");
+
+  // Overall status and run graph: one task, and one bar, per table.
   const progress = page.getByLabel("Progress");
   await expect(progress).toContainText("Index rebuilds");
-  await expect(progress).toContainText("11 of 20 done");
-  await expect(progress).toContainText("4 running · 1 paused · 1 failed · 3 queued");
+  await expect(progress).toContainText("11 of 22 done on 17 tables");
+  await expect(progress).toContainText("4 running · 1 paused · 1 failed · 4 queued · 1 not run");
   const graph = page.getByRole("group", { name: "Run graph" });
-  // Each table's tasks share one lane, so orders reads as one row in the huge lane and
-  // its dependencies need no arrows.
-  await expect(graph.locator("rect.task")).toHaveCount(11);
+  await expect(graph.locator("rect.task")).toHaveCount(6);
   await expect(graph.locator("path.edge")).toHaveCount(0);
   await expect(graph).toContainText("small: 11 tasks");
-  await expect(graph.locator("rect.task.estimated")).toHaveCount(3);
+  await expect(graph.locator("rect.task.estimated")).toHaveCount(1);
+  // A tick between two indexes of a table: orders 2, items 1, carts 1, users 1.
+  await expect(graph.locator("line.index-boundary")).toHaveCount(5);
+  await expect(
+    graph.getByRole("button", { name: /rebuild 3 indexes on app.public.orders.*orders_created_idx done, orders_status_idx running, orders_total_idx queued/ }),
+  ).toBeVisible();
 
   // Charts with hold and pause lines and pause/resume markers.
   const cpu = page.locator("figure.chart", { hasText: "CPU" }).first();
@@ -43,7 +51,7 @@ test("an operator watches a run and steers it", async ({ page }) => {
 
   // The event log says who and why, with the metrics at that moment.
   const log = page.getByLabel("Event log");
-  await expect(log).toContainText("otto asked rebuild items_sku_idx on app.public.items to be paused: hot table during the sale");
+  await expect(log).toContainText("otto asked rebuild 2 indexes on app.public.items to be paused: hot table during the sale");
   await expect(log.getByRole("row").nth(1)).toContainText("CPU");
 
   // Hold the run, with a reason.
@@ -58,10 +66,12 @@ test("an operator watches a run and steers it", async ({ page }) => {
   await expect(page.getByLabel("Gates")).toContainText("opened by otto");
 
   // Pause a running task from the table, then select a task from the graph.
-  await page.getByRole("button", { name: "Pause rebuild orders_status_idx on app.public.orders" }).click();
+  const active = page.getByLabel("Running, paused and failed tasks");
+  await expect(active).toContainText("orders_status_idx (2 of 3): create_copy");
+  await page.getByRole("button", { name: "Pause rebuild 3 indexes on app.public.orders" }).click();
   await expect(page.getByRole("alert")).toContainText("to be paused");
-  await graph.getByRole("button", { name: /rebuild orders_total_idx.*estimated/ }).click();
-  await expect(page.getByLabel("Selected task")).toContainText("rebuild orders_total_idx on app.public.orders");
+  await graph.getByRole("button", { name: /rebuild 1 index on app.public.accounts.*estimated/ }).click();
+  await expect(page.getByLabel("Selected task")).toContainText("rebuild 1 index on app.public.accounts");
 });
 
 test("an admin reviews and approves a dry-run plan", async ({ page }) => {
