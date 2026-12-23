@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from concurrent.futures import Future
+from datetime import UTC, datetime
 
 from jobconsole import model
 from jobconsole.controller import loop as lp
@@ -54,6 +55,7 @@ class FakeControl:
         self.errors: dict[uuid.UUID, str] = {}
         self.events: list[model.Event] = []
         self.health: list[str] = []
+        self.samples: list[tuple] = []
         self.lease = True
         self.down = False
 
@@ -162,6 +164,10 @@ class FakeControl:
     def set_health(self, level: str) -> None:
         self._up()
         self.health.append(level)
+
+    def add_health_samples(self, ts, rows) -> None:
+        self._up()
+        self.samples += [(ts, node_id, m, level) for node_id, m, level in rows]
 
 
 def _store(available=80 * GB, capacity=100 * GB):
@@ -355,6 +361,77 @@ class World:
             status = self.controller.tick()
             self.clock.advance(10)
         return status
+
+
+# --- health samples for the charts ----------------------------------------------------
+
+
+def test_each_reading_is_saved_for_the_charts_with_the_level():
+    w = World()
+    w.health.set("hold")
+    w.tick()
+    [(ts, node, m, level)] = w.control.samples
+    assert ts == datetime.fromtimestamp(1_000_000.0, UTC)
+    assert (node, level) == (1, "hold")
+    assert m["cpu_fraction"] == 0.1
+    assert m["p99_seconds"] == 0.01
+    assert m["memory_fraction"] == 2 / 64
+    assert m["disk_free_fraction"] == 0.8
+    assert m["io_overload"] == 0.0
+    assert "qps" not in m  # no earlier reading yet
+
+
+def _waiting_world(**kwargs) -> World:
+    """A run with one task that never starts, so it never finishes."""
+    w = World(**kwargs)
+    w.control.add(_new("a"))
+    w.health.set("hold")
+    return w
+
+
+def test_samples_are_saved_every_30_seconds_with_qps_from_the_last_sample():
+    w = _waiting_world()
+    w.tick()  # t0: saved
+    node = w.target.snap.nodes[0]
+    w.target.snap = dataclasses.replace(
+        w.target.snap, nodes=(dataclasses.replace(node, updated_epoch=31.0, query_count=600.0),)
+    )
+    w.tick(2)  # t0+10, t0+20: too soon
+    assert len(w.control.samples) == 1
+    w.tick()  # t0+30
+    assert len(w.control.samples) == 2
+    _, _, m, _ = w.control.samples[1]
+    assert m["qps"] == 20.0  # 600 queries over the node's own 30 s
+
+
+def test_no_sample_is_saved_from_an_unavailable_reading():
+    w = _waiting_world()
+    w.target.snap = Snapshot.unavailable("ConnectionTimeout")
+    w.tick()
+    assert w.control.samples == []
+    w.target.snap = Snapshot(status="ok", nodes=(_node(),), stores=(_store(),))
+    w.tick()  # the next good reading is saved at once, not 30 s later
+    assert len(w.control.samples) == 1
+
+
+def test_samples_need_the_lease_and_a_running_run():
+    w = World(run_state="planned")
+    w.tick()
+    assert w.control.samples == []
+    w.control.run_state = "running"
+    w.control.lease = False
+    w.tick()
+    assert w.control.samples == []
+
+
+def test_samples_are_saved_while_the_run_is_held_or_paused():
+    w = World()
+    w.control.add(_new("a"))
+    w.control.run_desired = "held"
+    w.tick()
+    w.control.run_desired = "paused"
+    w.tick(3)
+    assert len(w.control.samples) == 2
 
 
 # --- one tick, admission and steps ----------------------------------------------------

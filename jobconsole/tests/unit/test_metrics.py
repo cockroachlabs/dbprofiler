@@ -136,3 +136,64 @@ def test_a_timeout_reads_as_unavailable():
     snap = metrics.read_snapshot(_TimingOut(), timeout_seconds=5)
     assert snap.status == "unavailable"
     assert "timeout" in snap.error
+
+
+def test_p50_is_read_in_seconds(nodes):
+    assert nodes[0].p50_seconds == pytest.approx(0.004)
+    assert nodes[2].p50_seconds is None
+
+
+# --- chart samples --------------------------------------------------------------------
+
+
+def test_chart_metrics_give_one_row_per_fresh_node_with_the_chart_keys(nodes, stores):
+    before = metrics.Snapshot.from_samples(nodes[:2], stores[:2])
+    later = [
+        replace(nodes[0], updated_epoch=1030.0, query_count=53000),
+        replace(nodes[1], updated_epoch=1031.0, query_count=61600),
+    ]
+    after = metrics.Snapshot.from_samples(later, stores[:2])
+    rows = metrics.chart_metrics(before, after)
+    assert sorted(rows) == [1, 2]
+    assert rows[1] == pytest.approx(
+        {
+            "qps": 100.0,
+            "p50_seconds": 0.004,
+            "p99_seconds": 0.045,
+            "cpu_fraction": 0.31,
+            "memory_fraction": 2147483648 / 17179869184,
+            "io_overload": 0.05,
+            "disk_free_fraction": 300 / 500,
+        }
+    )
+    assert rows[2]["qps"] == pytest.approx(20.0)
+
+
+def test_chart_metrics_leave_out_stale_and_unreported_nodes(nodes, stores):
+    # A stale row repeats old numbers and an unreported one is all zeros: either would
+    # draw a reading that never happened.
+    blank = replace(nodes[1], cpu_fraction=0.0, rss_bytes=0.0, total_mem_bytes=0.0)
+    snap = metrics.Snapshot.from_samples([nodes[0], blank, nodes[2]], stores)
+    assert sorted(metrics.chart_metrics(None, snap)) == [1]
+
+
+def test_chart_metrics_without_a_rate_or_a_value_leave_the_key_out(nodes, stores):
+    no_p50 = replace(nodes[0], p50_seconds=None)
+    snap = metrics.Snapshot.from_samples([no_p50], stores[:1])
+    row = metrics.chart_metrics(None, snap)[1]
+    assert "qps" not in row  # no earlier reading to take a rate from
+    assert "p50_seconds" not in row
+    # Same reading twice: the node has not refreshed, so there is no rate either.
+    assert "qps" not in metrics.chart_metrics(snap, snap)[1]
+
+
+def test_chart_metrics_take_the_worst_store_of_a_node(nodes, stores):
+    second = replace(stores[0], store_id=9, io_overload=0.7, available_bytes=100e9)
+    snap = metrics.Snapshot.from_samples(nodes[:1], [stores[0], second])
+    row = metrics.chart_metrics(None, snap)[1]
+    assert row["io_overload"] == pytest.approx(0.7)
+    assert row["disk_free_fraction"] == pytest.approx(100 / 500)
+
+
+def test_an_unavailable_snapshot_has_no_chart_metrics():
+    assert metrics.chart_metrics(None, metrics.Snapshot.unavailable("Timeout")) == {}

@@ -35,6 +35,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -88,6 +89,9 @@ class LoopPolicy:
     # How long after admission a build counts against memory on its estimate, before
     # the RSS that nodes report can be trusted to include it.
     memory_ramp_seconds: float = 60.0
+    # Health samples for the UI charts are saved at most this often: the design's
+    # 30 s metrics cadence, and few enough rows that a 6 h chart stays small.
+    sample_interval_seconds: float = 30.0
 
 
 # --- the interfaces -------------------------------------------------------------------
@@ -107,6 +111,9 @@ class Control(Protocol):
     def append_event(self, task_id: UUID | None, kind: str, detail: dict[str, Any]) -> None: ...
     def list_events(self) -> list[model.Event]: ...
     def set_health(self, level: str) -> None: ...
+    def add_health_samples(
+        self, ts: datetime, rows: Sequence[tuple[int, dict[str, float], str]]
+    ) -> None: ...
 
 
 class Target(Protocol):
@@ -200,6 +207,9 @@ class Controller:
         self._pause_counts: dict[UUID, int] | None = None
         self._episode: _Episode | None = None
         self._level: str | None = None
+        # The reading behind the last saved health sample, and when it was saved.
+        self._sample_base: Snapshot | None = None
+        self._sampled_at: float | None = None
         self._control_misses = 0
         self._job_failures: set[tuple[int, str]] = set()
         # Tasks holding jobs, as last known, for pausing them when control is lost.
@@ -253,6 +263,7 @@ class Controller:
             console_active=any(t.state == "running" for t in tasks),
             in_blackout=any(b.start <= now < b.end for b in self.blackouts),
         )
+        self._save_sample(now, snap, verdict.level)
         if verdict.level != self._level:
             self._level = verdict.level
             c.set_health(verdict.level)
@@ -312,6 +323,21 @@ class Controller:
         return "running"
 
     # --- bookkeeping -------------------------------------------------------------------
+
+    def _save_sample(self, now: float, snap: Snapshot, level: str) -> None:
+        """Save this reading for the UI charts, one row per fresh node, at most once per
+        sample interval. QPS is each node's rate since the last saved reading."""
+        if self._sampled_at is not None and now - self._sampled_at < (
+            self.policy.sample_interval_seconds
+        ):
+            return
+        rows = metrics.chart_metrics(self._sample_base, snap)
+        if not rows:
+            return
+        ts = datetime.fromtimestamp(now, UTC)
+        self.control.add_health_samples(ts, [(n, m, level) for n, m in sorted(rows.items())])
+        self._sample_base = snap
+        self._sampled_at = now
 
     def _seed(self, events: Sequence[model.Event], tasks: Iterable[model.Task]) -> None:
         """Rebuild what a restart lost from the event log: health pause counts, and
@@ -855,6 +881,12 @@ class StoreControl:
 
     def set_health(self, level: str) -> None:
         self._do(lambda conn: store.set_cluster_health(conn, self.cluster_id, level))
+
+    def add_health_samples(
+        self, ts: datetime, rows: Sequence[tuple[int, dict[str, float], str]]
+    ) -> None:
+        samples = [(ts, node_id, m, level) for node_id, m, level in rows]
+        self._do(lambda conn: store.add_health_samples(conn, self.cluster_id, samples))
 
 
 class SqlTarget:

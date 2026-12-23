@@ -50,8 +50,10 @@ serve --ui-dir` serves beside the API. Sign in with a local user. For a run it s
 
 The charts read health samples (`GET /api/clusters/{id}/health`). Each sample's `metrics`
 uses these keys, all optional: `qps`, `p50_seconds`, `p99_seconds`, `cpu_fraction`,
-`memory_fraction`, `io_overload`, `disk_free_fraction`. The controller does not write
-samples yet, so on a live run the charts stay empty until it does.
+`memory_fraction`, `io_overload`, `disk_free_fraction`. The controller saves one sample
+per fresh node every 30 seconds while its run is running, held or paused: QPS is the
+node's rate since the previous sample, and the two disk metrics are the node's worst
+store. Stale or unreported nodes are left out rather than drawn as zeros.
 
 ## Development
 

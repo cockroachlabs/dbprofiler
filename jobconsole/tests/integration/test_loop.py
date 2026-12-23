@@ -427,3 +427,43 @@ def _swallow(fn):
         fn()
     except psycopg.Error:
         pass
+
+
+CHART_KEYS = {
+    "qps",
+    "p50_seconds",
+    "p99_seconds",
+    "cpu_fraction",
+    "memory_fraction",
+    "io_overload",
+    "disk_free_fraction",
+}
+
+
+def test_the_loop_saves_health_samples_the_charts_can_read(connect, conn):
+    t = _table(connect(), rows=10)
+    policy = lp.LoopPolicy(interval_seconds=0.5, health_window_seconds=0, sample_interval_seconds=0)
+    rig = Rig(connect, conn, t, policy=policy)
+    store.set_run_desired_state(conn, rig.run_id, "held")  # watch only, start nothing
+
+    def with_qps():
+        return [s for s in store.list_health_samples(conn, rig.cluster, None) if "qps" in s.metrics]
+
+    # QPS is a rate, so it needs two readings of a node that has refreshed in between
+    # (nodes refresh every 10 s).
+    rig.tick_until(with_qps, timeout=60)
+    rig.drain()
+    samples = store.list_health_samples(conn, rig.cluster, None)
+    assert {s.level for s in samples} <= {"green", "hold"}
+    sample = with_qps()[-1]
+    assert set(sample.metrics) == CHART_KEYS
+    m = sample.metrics
+    assert m["qps"] >= 0
+    assert 0 < m["p50_seconds"] <= m["p99_seconds"]
+    assert 0 <= m["cpu_fraction"] <= 1
+    assert 0 < m["memory_fraction"] < 1
+    assert m["io_overload"] >= 0
+    assert 0 < m["disk_free_fraction"] <= 1
+    assert store.get_run(conn, rig.run_id)[0] == "running"
+    [task] = rig.tasks().values()
+    assert task.state == "pending"  # held: watched, not touched

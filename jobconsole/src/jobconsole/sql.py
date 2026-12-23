@@ -479,6 +479,7 @@ SELECT node_id,
        (metrics->>'sys.totalmem')::FLOAT AS total_mem,
        (metrics->>'sql.query.count')::FLOAT AS query_count,
        (metrics->>'sql.txn.contended.count')::FLOAT AS contended_count,
+       (metrics->>'sql.service.latency-p50')::FLOAT AS p50_ns,
        (metrics->>'sql.service.latency-p99')::FLOAT AS p99_ns,
        (metrics->>'rpc.connection.avg_round_trip_latency')::FLOAT AS rtt_ns,
        (metrics->>'liveness.livenodes')::FLOAT AS live_nodes

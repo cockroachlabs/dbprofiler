@@ -48,6 +48,8 @@ class NodeSample:
     # on macOS does that (seen on v25.4), and a blind CPU rule would never hold.
     host_cpu_fraction: float | None = None
     cpu_source: Literal["process", "host"] = "process"
+    # Charted, never judged: the rules watch P99.
+    p50_seconds: float | None = None
 
     @property
     def not_reporting(self) -> bool:
@@ -108,6 +110,7 @@ def _parse_node_row(r: Mapping[str, Any]) -> NodeSample:
         live_nodes=_float(r["live_nodes"]),
         host_cpu_fraction=host,
         cpu_source=source,
+        p50_seconds=_ns_to_s(r["p50_ns"]),
     )
 
 
@@ -195,3 +198,37 @@ def cluster_rates(before: Snapshot, after: Snapshot) -> dict[str, float]:
         total["contended_per_s"] += rates["contended_per_s"]
         total["nodes_with_rate"] += 1
     return total
+
+
+def chart_metrics(before: Snapshot | None, after: Snapshot) -> dict[int, dict[str, float]]:
+    """What the UI charts for each node in one reading, keyed by node id.
+
+    Only fresh nodes: a stale row repeats old numbers and an unreported one is all
+    zeros, and either would draw a reading that never happened. A metric with no
+    value is left out rather than written as zero. QPS is the node's rate since
+    `before`; a disk metric is the node's worst store (highest I/O overload, least
+    free space)."""
+    if after.status == "unavailable":
+        return {}
+    earlier = {n.node_id: n for n in before.nodes} if before else {}
+    stale = set(after.stale_nodes)
+    out: dict[int, dict[str, float]] = {}
+    for node in after.nodes:
+        if node.node_id in stale:
+            continue
+        prev = earlier.get(node.node_id)
+        rates = node_rates(prev, node) if prev else None
+        stores = [s for s in after.stores if s.node_id == node.node_id]
+        io = [s.io_overload for s in stores if s.io_overload is not None]
+        free = [f for f in (s.free_fraction for s in stores) if f is not None]
+        values = {
+            "qps": rates["qps"] if rates else None,
+            "p50_seconds": node.p50_seconds,
+            "p99_seconds": node.p99_seconds,
+            "cpu_fraction": node.cpu_fraction,
+            "memory_fraction": node.memory_fraction,
+            "io_overload": max(io) if io else None,
+            "disk_free_fraction": min(free) if free else None,
+        }
+        out[node.node_id] = {k: v for k, v in values.items() if v is not None}
+    return out
