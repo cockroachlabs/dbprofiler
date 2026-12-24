@@ -1,0 +1,19 @@
+table_id,index_id,index_name,index_type,is_unique,is_inverted,is_sharded,visibility,create_statement
+110,1,orders_pkey,primary,t,f,f,1,CREATE UNIQUE INDEX orders_pkey ON public.orders (id ASC)
+110,2,orders_status_idx,secondary,f,f,f,1,CREATE INDEX orders_status_idx ON public.orders (status ASC) STORING (total)
+110,3,orders_customer_id_idx,secondary,f,f,f,1,CREATE INDEX orders_customer_id_idx ON public.orders (customer_id ASC)
+110,4,orders_open_idx,secondary,f,f,f,1,CREATE INDEX orders_open_idx ON public.orders (created_at DESC) WHERE status = 'open':::STRING
+110,5,orders_placed_idx,secondary,f,f,f,1,CREATE INDEX orders_placed_idx ON public.orders (placed_at ASC)
+111,1,line_items_pkey,primary,t,f,f,1,"CREATE UNIQUE INDEX line_items_pkey ON public.line_items (order_id ASC, line ASC)"
+111,2,line_items_sku_idx,secondary,f,f,f,1,CREATE INDEX line_items_sku_idx ON public.line_items (sku ASC)
+111,3,line_items_ref_key,secondary,t,f,f,1,CREATE UNIQUE INDEX line_items_ref_key ON public.line_items (ref ASC)
+112,1,customers_pkey,primary,t,f,f,1,CREATE UNIQUE INDEX customers_pkey ON public.customers (id ASC)
+112,2,customers_email_key,secondary,t,f,f,1,CREATE UNIQUE INDEX customers_email_key ON public.customers (email ASC)
+112,3,customers_name_idx,secondary,f,f,f,0,CREATE INDEX customers_name_idx ON public.customers (name ASC) NOT VISIBLE
+113,1,coupons_pkey,primary,t,f,f,1,CREATE UNIQUE INDEX coupons_pkey ON public.coupons (id ASC)
+113,2,coupons_code_key,secondary,t,f,f,1,CREATE UNIQUE INDEX coupons_code_key ON public.coupons (code ASC)
+113,3,coupons_expiry_idx,secondary,f,f,t,0.5,CREATE INDEX coupons_expiry_idx ON public.coupons (expires_at ASC) USING HASH WITH (bucket_count=8) VISIBILITY 0.50
+113,4,coupons_expiry_idx__rb,secondary,f,f,t,0.5,CREATE INDEX coupons_expiry_idx__rb ON public.coupons (expires_at ASC) USING HASH WITH (bucket_count=8) VISIBILITY 0.50
+114,1,Audit Log_pkey,primary,t,f,f,1,"CREATE UNIQUE INDEX ""Audit Log_pkey"" ON app.""Audit Log"" (id ASC)"
+114,2,Audit ts,secondary,f,f,f,1,"CREATE INDEX ""Audit ts"" ON app.""Audit Log"" (ts DESC)"
+115,1,sessions_pkey,primary,t,f,f,1,CREATE UNIQUE INDEX sessions_pkey ON public.sessions (id ASC)

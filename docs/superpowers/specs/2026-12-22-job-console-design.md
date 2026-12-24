@@ -160,28 +160,45 @@ across nodes and one big file loads on one node.
   `count(*)` on a 2M-row local table). Table statistics give row counts when present but can
   be stale. The planner never runs `count(*)`.
 - Hinted indexes from statement statistics.
-- Backup schedules from `SHOW SCHEDULES`, as blackout windows.
-- One task per index, resource key `table:<id>`, largest first within each lane.
+- Backup schedules are read by the controller, not the planner (see Backups).
+- One task per table, resource key `table:<id>`, largest table first within each lane. The task
+  rebuilds the table's secondary indexes one after another, largest first, and runs in the
+  lane of its largest index. Its sizing is the sum of the rebuilds' work and time; its extra
+  disk is the largest index, because each old index is dropped before the next build starts.
 
 ### Statistics during rebuilds
 
 Measured on v25.4.0: `CREATE INDEX` triggers an automatic full statistics refresh of the
 table about a minute later. With the table setting
 `sql_stats_automatic_collection_enabled = false`, it does not. Turning the setting back on
-does not trigger a refresh. Statistics are kept per column, and a rebuilt index has the same
+does not trigger a refresh. One exception, also measured: a table created moments
+earlier still gets its first automatic refresh after the setting is turned off; a table that
+already has automatic statistics does not. Statistics are kept per column, and a rebuilt index has the same
 columns, so existing statistics stay valid and the swap need not wait.
 
-For a large or huge table with two or more indexes, the planner emits a small graph:
+For a large or huge table with two or more indexes, the table's task wraps its rebuilds:
 
 1. Record the table's current setting, then turn automatic statistics off for that table.
 2. Rebuild each index (each swaps and drops its old copy as soon as it is verified).
 3. Restore the recorded setting exactly (`RESET`, or the explicit value). Optionally run one
    `CREATE STATISTICS` if statistics were already stale.
 
-The restore also runs on stop or cancel. If automatic statistics are already off for the table
-or the cluster, steps 1 and 3 are skipped. Small tables skip the graph.
+All three are steps of the one table task, in one lane slot, so no separate tasks or edges are
+needed. The restore also runs on stop, cancel, and when the task fails. If automatic
+statistics are already off for the table or the cluster, steps 1 and 3 are left out and the
+setting is never touched. Small tables and tables with one index leave them out too.
 
-### Executor: steps per index
+### Executor: steps of a table task
+
+A table task's steps are `stats_off` (when planned), then for the n-th index the six steps
+below named `<n>:<step>`, then `stats_restore`. Each index's steps run to the end before the
+next index starts. If a step of one index fails, the whole table task fails: the loop at once
+makes any hidden original visible again and puts the auto-stats setting back. Indexes already
+rebuilt stay rebuilt, and the rest wait for a person. If a restore cannot finish, the UI warns
+which table may still have automatic statistics off and shows the statement that puts the
+recorded setting back.
+
+Rebuilding one index:
 
 1. **Check.** The index still exists with the same definition, no other schema change is
    running on the table, and every store has enough free disk.
@@ -197,8 +214,14 @@ or the cluster, steps 1 and 3 are skipped. Small tables skip the graph.
    With `autocommit_before_ddl = true` (and READ COMMITTED) each rename commits on its own and
    hinted queries fail in the gap; in one transaction they see the old or the new index,
    never neither.
-6. **Drop the old index.** If something still depends on it, leave it hidden and mark it for
-   a manual drop.
+6. **Drop the old index.** A plain `DROP INDEX ... RESTRICT` first. CockroachDB refuses it
+   for a unique index declared inside `CREATE TABLE` and for any unique index a foreign key
+   points at. Then `DROP INDEX ... CASCADE` runs in one transaction that commits only if
+   every foreign key on the table, from any database, survived and now resolves to the copy,
+   and only if no view or function names the old index. The transaction already sees the
+   drop's effect, so a lost key is caught before anything commits. Otherwise it rolls back,
+   and the old index stays hidden, marked for a manual drop. A `CASCADE` never drops a
+   foreign key silently.
 
 Every step is safe to re-run.
 
@@ -226,13 +249,17 @@ seconds old counts as a hold, and so does a metrics query that times out.
 
 Also: live nodes, free disk (`capacity.available`) against a floor, and round-trip time
 (logged only). A pause needs two bad readings in a row. The P99 limit defaults to 1.5x
-baseline or baseline + 20 ms, whichever is higher, and can be set directly.
+baseline or baseline + 20 ms, whichever is higher, and can be set directly. The baseline is
+learned once per run, from the first 10 quiet minutes, and logged: a restarted controller
+starts from it.
 
 Levels: **green** (admit, grow), **hold** (start nothing new), **pause** (pause running work,
 heaviest first), **stop** (a node is down or disk is under the floor: pause all, alert, wait).
 
 When a pause triggers: re-check up to 3 times (2 minutes apart, 5 for disk I/O), resume if
 healthy, otherwise stop. The same build paused 3 times also stops the run.
+A stopped run waits for a person. Resuming it lets it go on, holding any task an operator
+paused, and its builds' pause counts start over.
 
 ### Lanes
 
@@ -241,16 +268,53 @@ medium 4, small 8. After 10 minutes at green with clear headroom, add one slot t
 the most queued work. On pause, halve the lanes and pause huge tasks first, then large; let
 small tasks finish.
 
+A table task keeps its lane slot through the health windows between its indexes, since another
+build follows. In the window after its last build it runs no build and has only light steps
+left, so it gives back its lane slot. It keeps its table, so nothing else starts on that table,
+and its disk bytes still count against the floor. Pausing to shed load never picks it. Pause,
+resume and cancel act on the whole table task; cancel also restores what it changed.
+
 ### Admission check per task
 
 - Extra disk (index bytes times replication factor) fits above the free-disk floor, counting
   what running tasks will still add.
-- Running backfills times their buffer stay under a share of node RAM. The buffer limit is the
-  internal setting `schemachanger.backfiller.max_buffer_size` (512 MiB by default in v25.4),
-  read at preflight together with each node's memory.
+- On every node, the memory it reports now (`sys.rss`) plus an estimate per build that RSS
+  cannot show yet (this one, and any admitted in the last minute; 1 GiB each by default)
+  stays under the memory hold line. Measured on a local v25.4.0 cluster, RSS rose 1.5 to 4 GB
+  per busy node while index builds ran, about the same with a 64 MiB or the default 512 MiB
+  `schemachanger.backfiller.max_buffer_size`, so the buffer setting does not predict memory.
 - The task's estimated time ends before the next blackout (full backups, business hours).
 - No running task shares its resource keys. A schema change the console did not start also
   locks its table.
+
+### Backups
+
+The controller reads backup schedules and backup jobs every tick. It never touches them.
+
+- An active full backup schedule is a blackout from its next run, for as long as the
+  slowest of its last 5 finished runs took, x 1.5 (30 minutes if it never ran).
+- While any backup runs, nothing new is admitted, and health learns no baseline.
+- While a full backup runs, huge and large builds are paused, and they resume when its
+  job ends. Small and medium builds finish. These pauses do not count towards the
+  three-pause stop.
+- A scheduled backup is full or incremental by its schedule. One started by hand counts
+  as full: CockroachDB records both kinds as `BACKUP INTO '<folder>' IN '<location>'`.
+- A schedule's command and a job's description are never read: they carry the storage
+  location, which can hold a credential.
+- If backups cannot be read, the run goes on as before, guarded by health alone, and
+  says so once.
+
+### Changing thresholds while a run goes on
+
+An admin may change a run's P99 limit and its CPU, memory and disk I/O hold and pause lines
+from the CLI (`jobconsole thresholds <run> --set p99_limit_ms=75`) or the API
+(`POST /api/runs/{id}/thresholds`); the UI's charts draw the lines in force. Each must stay in its bounds (`health.rules.TUNABLE`; the
+P99 limit 5 to 500 ms), a hold line stays under its pause line, and anything else is
+refused with the reason before it is saved. The overrides are kept in the run's policy,
+logged with who changed them and why, and audited. The controller reads the run every tick
+and applies a change at the next one, on top of the thresholds it started with, without a
+restart; admission's memory line follows the health rules'. Taking an override away goes
+back to the starting value.
 
 ### Other jobs
 
@@ -267,9 +331,14 @@ The console never changes cluster settings and never touches jobs it did not sta
 - **Charts:** QPS, P50/P99, CPU, memory, I/O overload and disk per node, with hold and pause
   lines and markers where the console paused or resumed work.
 - **Run graph:** the swim lanes drawn as one graph over time. Each lane is a track, its slots
-  are sub-tracks, tasks sit at their real times, and dependency edges cross tracks. Queued
-  tasks sit at their estimated start. The small lane draws as one band with a count. A phase
-  strip above gives done/total per phase. No node-by-node graph of thousands of tasks.
+  are sub-tracks, and each table task is one bar at its real times, with a tick between its
+  indexes (finished indexes end where their last step finished; the rest share the bar by
+  estimate) and its finished indexes shaded while it runs. Dependency edges cross tracks.
+  Queued tasks sit at their estimated start. The small lane draws as one band with a count.
+  One overall status above gives index rebuilds done of total across the tables, with
+  running, paused, failed, queued and not-run counts. The auto-stats setting around a table's
+  rebuilds is a step, not counted. A warning lists any table the console could not put back.
+  No node-by-node graph of thousands of tasks.
 - **Controls:** pause or resume a run, lane or task; hold versus pause; live lane caps and
   thresholds; approve gates; retry, skip or cancel; approve the dry-run plan.
 - **Event log:** every decision with who, why and the metrics at that moment.
@@ -300,6 +369,7 @@ The console never changes cluster settings and never touches jobs it did not sta
 |---|---|---|
 | CREATE | Each table in scope | Index DDL and the table's automatic-statistics setting |
 | SELECT | Each table in scope | `CREATE STATISTICS` and optional row-count checks |
+| USAGE | Each schema in scope other than `public` | Index DDL there (every role has it on `public`) |
 | VIEWACTIVITY | System | Span stats, statement statistics |
 | VIEWCLUSTERMETADATA | System | `kv_node_status` and `kv_store_status` |
 | VIEWCLUSTERSETTING | System | Backfill buffer and statistics settings |

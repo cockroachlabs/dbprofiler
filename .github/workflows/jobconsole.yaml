@@ -1,0 +1,177 @@
+name: Job Console
+
+# The Job Console under jobconsole/ is a separate tool from dbprofiler.py, with its
+# own dependencies and rules (.claude/rules/jobconsole.md). This workflow runs only
+# when it changes; ci.yaml keeps covering dbprofiler.py.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "jobconsole/**"
+      - ".github/workflows/jobconsole*.yaml"
+  pull_request:
+    paths:
+      - "jobconsole/**"
+      - ".github/workflows/jobconsole*.yaml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: jobconsole
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Unit tests
+        run: pytest -v tests/unit
+
+  # Runs the integration suite against a disposable, insecure, single-node CockroachDB
+  # of the supported version. It lives only for this job and holds no real data, so the
+  # root user and an insecure URL are fine here and nowhere else.
+  integration:
+    runs-on: ubuntu-24.04
+    env:
+      JOBCONSOLE_TEST_URL: postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Start CockroachDB
+        run: |
+          set -euo pipefail
+          docker run -d --name crdb -p 26257:26257 cockroachdb/cockroach:v25.4.0 \
+            start-single-node --insecure
+          for _ in $(seq 60); do
+            if docker exec crdb ./cockroach sql --insecure -e "SELECT 1" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs crdb >&2
+          exit 1
+
+      # The suite skips itself when JOBCONSOLE_TEST_URL is unset. Here a skip would mean
+      # a green job that tested nothing, so any skip fails the step.
+      - name: Integration tests
+        run: |
+          set -euo pipefail
+          pytest -v -rs tests/integration | tee /tmp/integration.log
+          if grep -qE '[0-9]+ skipped' /tmp/integration.log; then
+            echo "integration tests skipped; they must run in CI" >&2
+            exit 1
+          fi
+
+      - name: Stop CockroachDB
+        if: always()
+        run: docker rm -f crdb
+
+  # The web UI: type check, unit tests and build, then the Playwright smoke test of the
+  # built UI against the real API and a control database seeded on a disposable,
+  # insecure, single-node CockroachDB (the same throwaway setup as the integration job).
+  ui:
+    runs-on: ubuntu-24.04
+    env:
+      JOBCONSOLE_TEST_URL: postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable
+    defaults:
+      run:
+        working-directory: jobconsole/ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: jobconsole/ui/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          npm ci
+          pip install -e ..
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Install the browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Start CockroachDB
+        run: |
+          set -euo pipefail
+          docker run -d --name crdb -p 26257:26257 cockroachdb/cockroach:v25.4.0 \
+            start-single-node --insecure
+          for _ in $(seq 60); do
+            if docker exec crdb ./cockroach sql --insecure -e "SELECT 1" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs crdb >&2
+          exit 1
+
+      - name: Smoke test
+        run: npx playwright test
+
+      - name: Stop CockroachDB
+        if: always()
+        run: docker rm -f crdb
+
+  # dbprofiler's root `python -m unittest` must keep discovering only its own
+  # tests. If a stray __init__.py ever pulled jobconsole/ into that run, the
+  # count would change; the isolation unit test checks the cause, this checks
+  # the effect.
+  root-unittest-unaffected:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Root discovery finds no Job Console tests
+        run: |
+          set -euo pipefail
+          python -m unittest discover -v 2>&1 | tee /tmp/discover.log >/dev/null
+          if grep -E '(^|[ (])(jobconsole|tests\.unit)' /tmp/discover.log; then
+            echo "root unittest discovery picked up Job Console tests" >&2
+            exit 1
+          fi

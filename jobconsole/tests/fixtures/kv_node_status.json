@@ -1,0 +1,5 @@
+[
+  {"node_id": 1, "updated_epoch": 1000.0, "age_seconds": 4.2, "cpu": 0.31, "host_cpu": 0.48, "rss": 2147483648, "total_mem": 17179869184, "query_count": 50000, "contended_count": 120, "p50_ns": 4000000, "p99_ns": 45000000, "rtt_ns": 800000, "live_nodes": 3},
+  {"node_id": 2, "updated_epoch": 1001.0, "age_seconds": 3.1, "cpu": 0.42, "host_cpu": 0.55, "rss": 3221225472, "total_mem": 17179869184, "query_count": 61000, "contended_count": 80, "p50_ns": 5000000, "p99_ns": 52000000, "rtt_ns": 900000, "live_nodes": 3},
+  {"node_id": 3, "updated_epoch": 960.0, "age_seconds": 45.0, "cpu": null, "host_cpu": null, "rss": 1073741824, "total_mem": 17179869184, "query_count": 40000, "contended_count": 10, "p50_ns": null, "p99_ns": 39000000, "rtt_ns": null, "live_nodes": 3}
+]

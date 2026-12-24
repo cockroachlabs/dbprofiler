@@ -1,0 +1,7 @@
+table_id,database_id,database_name,schema_name,table_name,reloptions,estimated_row_count
+110,104,shop,public,orders,,90000000
+111,104,shop,public,line_items,sql_stats_automatic_collection_enabled=true,250000000
+112,104,shop,public,customers,sql_stats_automatic_collection_enabled=false,0
+113,104,shop,public,coupons,,5000
+114,104,shop,app,Audit Log,,0
+115,104,shop,public,sessions,,12000
