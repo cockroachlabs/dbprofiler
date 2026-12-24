@@ -18,6 +18,11 @@ OLD_HIDDEN = (
 TABLE = ("shop", "public", "orders")
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_waits(monkeypatch):
+    monkeypatch.setattr(ex, "_retry_delay", lambda attempt: 0.0)
+
+
 def _spec(**index):
     base = {
         "name": "orders_status_idx",
@@ -99,11 +104,22 @@ class FakeCluster:
         return [s for _, s, _ in self.log if s.split()[0] in ("CREATE", "ALTER", "DROP")]
 
 
+class FakeInfo:
+    def __init__(self):
+        self.transaction_status = psycopg.pq.TransactionStatus.IDLE
+
+
 class FakeConn:
+    """An autocommit connection. It tracks the transaction state as CockroachDB does
+    with autocommit_before_ddl off: a failed COMMIT ends the transaction, a failed
+    statement leaves it aborted, and COMMIT or ROLLBACK with no transaction open is an
+    error (NoActiveSqlTransaction)."""
+
     def __init__(self, cluster, number):
         self.cluster = cluster
         self.number = number
         self.closed = False
+        self.info = FakeInfo()
 
     def __enter__(self):
         return self
@@ -114,8 +130,21 @@ class FakeConn:
     def execute(self, query, params=None):
         c = self.cluster
         c.log.append((self.number, query, params))
+        status = psycopg.pq.TransactionStatus
+        in_txn = self.info.transaction_status != status.IDLE
+        if query in (sql.SQL_COMMIT, sql.SQL_ROLLBACK) and not in_txn:
+            raise psycopg.errors.NoActiveSqlTransaction("there is no transaction in progress")
         if query in c.fail:
-            raise c.fail.pop(query)
+            error = c.fail.pop(query)
+            if query == sql.SQL_COMMIT:
+                self.info.transaction_status = status.IDLE
+            elif in_txn:
+                self.info.transaction_status = status.INERROR
+            raise error
+        if query == sql.SQL_BEGIN_SERIALIZABLE:
+            self.info.transaction_status = status.INTRANS
+        elif query in (sql.SQL_COMMIT, sql.SQL_ROLLBACK):
+            self.info.transaction_status = status.IDLE
         answers = {
             sql.SQL_CURRENT_DATABASE: [(c.database,)],
             sql.SQL_EXEC_TABLE_INDEXES: c.indexes,
@@ -467,8 +496,24 @@ def test_swap_retries_a_serialization_failure_after_rolling_back():
     cluster.fail[sql.SQL_COMMIT] = psycopg.errors.SerializationFailure("restart transaction")
     assert _executor(cluster).run_step(_one(), "1:swap").done
     statements = [s for _, s, _ in cluster.log]
-    assert statements.count(sql.SQL_ROLLBACK) == 1
+    # The failed COMMIT already ended the transaction: a ROLLBACK then would raise
+    # NoActiveSqlTransaction and hide the retry.
+    assert statements.count(sql.SQL_ROLLBACK) == 0
     assert statements.count(sql.SQL_COMMIT) == 2
+
+
+def test_swap_retries_a_serialization_failure_inside_the_transaction():
+    cluster = FakeCluster(
+        [PK, _row(2, "orders_status_idx", HIDDEN, 0.0), _row(9, "orders_status_idx__rb", COPY)]
+    )
+    rename = sql.rename_index(
+        ("shop", "public", "orders"), "orders_status_idx", "orders_status_idx__rb_old"
+    )
+    cluster.fail[rename] = psycopg.errors.SerializationFailure("restart transaction")
+    assert _executor(cluster).run_step(_one(), "1:swap").done
+    statements = [s for _, s, _ in cluster.log]
+    assert statements.count(sql.SQL_ROLLBACK) == 1
+    assert statements.count(sql.SQL_COMMIT) == 1
 
 
 def test_swap_after_it_happened_does_nothing_and_holds_for_hinted_indexes():
@@ -607,6 +652,56 @@ def test_no_cascade_while_a_view_or_function_names_the_old_index():
     assert "shop.public.status_report" in result.manual_action
     assert CASCADE not in cluster.ddl()
     assert _session(cluster)[-1] == sql.SQL_ROLLBACK
+
+
+def test_a_cascade_whose_commit_fails_to_serialize_is_retried():
+    # Seen on a busy cluster: the CASCADE's COMMIT fails, which ends the transaction.
+    # The ROLLBACK that used to follow raised NoActiveSqlTransaction and hid the real
+    # error, and the step failed instead of retrying.
+    cluster = _refused()
+    cluster.fail[sql.SQL_COMMIT] = psycopg.errors.SerializationFailure("restart transaction")
+    result = _executor(cluster).run_step(_one(), "1:drop_old")
+    assert result.done and not result.manual_action
+    session = _session(cluster)
+    assert session.count(CASCADE) == 2
+    assert session.count(sql.SQL_COMMIT) == 2
+    assert sql.SQL_ROLLBACK not in session
+
+
+def test_a_cascade_commit_error_that_cannot_be_retried_is_raised_as_itself():
+    cluster = _refused()
+    cluster.fail[sql.SQL_COMMIT] = psycopg.errors.QueryCanceled("query execution canceled")
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        _executor(cluster).run_step(_one(), "1:drop_old")
+    assert sql.SQL_ROLLBACK not in _session(cluster)
+
+
+def test_a_cascade_statement_error_rolls_back_and_raises_as_itself():
+    cluster = _refused()
+    cluster.fail[CASCADE] = psycopg.errors.QueryCanceled("query execution canceled")
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        _executor(cluster).run_step(_one(), "1:drop_old")
+    assert _session(cluster)[-1] == sql.SQL_ROLLBACK
+
+
+def test_a_cascade_gives_up_after_repeated_serialization_failures():
+    cluster = _refused()
+
+    class CommitAlwaysFails(dict):
+        def __contains__(self, key):
+            return key == sql.SQL_COMMIT or dict.__contains__(self, key)
+
+        def pop(self, key, *default):
+            if key == sql.SQL_COMMIT:
+                return psycopg.errors.SerializationFailure("restart transaction")
+            return dict.pop(self, key, *default)
+
+    cluster.fail = CommitAlwaysFails(cluster.fail)
+    with pytest.raises(psycopg.errors.SerializationFailure):
+        _executor(cluster).run_step(_one(), "1:drop_old")
+    session = _session(cluster)
+    assert session.count(sql.SQL_COMMIT) == ex.SWAP_ATTEMPTS
+    assert sql.SQL_ROLLBACK not in session
 
 
 def test_drop_after_it_happened_does_nothing():

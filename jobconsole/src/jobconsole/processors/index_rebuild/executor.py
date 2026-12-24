@@ -32,6 +32,8 @@ the step ends, so the swap's session setting never leaks into other work.
 from __future__ import annotations
 
 import enum
+import random
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -513,53 +515,89 @@ def drop_keeping_foreign_keys(
     columns when there is one, which the rebuilt copy is.
 
     `session` must be an autocommit connection used for nothing else, as for swap_names().
+    Retries serialization failures, which a busy cluster gives at COMMIT.
     """
     session.execute(sql.SQL_SWAP_SESSION_SETUP)
-    session.execute(sql.SQL_BEGIN_SERIALIZABLE)
-    try:
-        dependents = session.execute(sql.SQL_EXEC_INDEX_DEPENDENTS, (table_id, index_id)).fetchall()
-        if dependents:
-            unnamed = [r[0] for r in dependents if r[3] is None]
-            functions = {
-                r[0]: r[1:]
-                for r in (session.execute(sql.SQL_FUNCTION_NAMES) if unnamed else ())
-                if r[0] in unnamed
-            }
-            session.execute(sql.SQL_ROLLBACK)
-            named = [
-                (dep_id, *(functions.get(dep_id, (db, schema, name))))
-                if name is None
-                else (dep_id, db, schema, name)
-                for dep_id, db, schema, name in dependents
-            ]
-            return CascadeOutcome(
-                dropped=False,
-                blocked_by=tuple(
-                    ".".join(sql.display_ident(p) for p in (db, schema, name))
-                    if name
-                    else f"view or function {dep_id}"
-                    for dep_id, db, schema, name in named
-                ),
-            )
-        before = _fk_rows(session, table_id)
-        session.execute(sql.drop_index_cascade(table, index))
-        after = _fk_rows(session, table_id)
-        lost = tuple(
-            shown
-            for key, (_, shown) in before.items()
-            if key not in after or after[key][0] == index_id
-        )
-        if lost:
-            session.execute(sql.SQL_ROLLBACK)
-            return CascadeOutcome(dropped=False, lost=lost)
-        session.execute(sql.SQL_COMMIT)
-        return CascadeOutcome(
-            dropped=True,
-            moved=tuple(shown for key, (i, shown) in before.items() if i == index_id),
-        )
-    except BaseException:
+    for attempt in range(SWAP_ATTEMPTS):
+        # The checks read catalog tables that span every descriptor, so two of these
+        # transactions at once invalidate each other. Run one at a time in this process.
+        with _CASCADE_LOCK:
+            session.execute(sql.SQL_BEGIN_SERIALIZABLE)
+            try:
+                return _drop_keeping_foreign_keys_once(
+                    session, table, index, table_id=table_id, index_id=index_id
+                )
+            except psycopg.errors.SerializationFailure:
+                _rollback(session)
+                if attempt == SWAP_ATTEMPTS - 1:
+                    raise
+            except BaseException:
+                _rollback(session)
+                raise
+        time.sleep(_retry_delay(attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _drop_keeping_foreign_keys_once(
+    session: psycopg.Connection, table: sql.TableName, index: str, *, table_id: int, index_id: int
+) -> CascadeOutcome:
+    """One attempt, inside the transaction drop_keeping_foreign_keys() opened."""
+    dependents = session.execute(sql.SQL_EXEC_INDEX_DEPENDENTS, (table_id, index_id)).fetchall()
+    if dependents:
+        unnamed = [r[0] for r in dependents if r[3] is None]
+        functions = {
+            r[0]: r[1:]
+            for r in (session.execute(sql.SQL_FUNCTION_NAMES) if unnamed else ())
+            if r[0] in unnamed
+        }
         session.execute(sql.SQL_ROLLBACK)
-        raise
+        named = [
+            (dep_id, *(functions.get(dep_id, (db, schema, name))))
+            if name is None
+            else (dep_id, db, schema, name)
+            for dep_id, db, schema, name in dependents
+        ]
+        return CascadeOutcome(
+            dropped=False,
+            blocked_by=tuple(
+                ".".join(sql.display_ident(p) for p in (db, schema, name))
+                if name
+                else f"view or function {dep_id}"
+                for dep_id, db, schema, name in named
+            ),
+        )
+    before = _fk_rows(session, table_id)
+    session.execute(sql.drop_index_cascade(table, index))
+    after = _fk_rows(session, table_id)
+    lost = tuple(
+        shown for key, (_, shown) in before.items() if key not in after or after[key][0] == index_id
+    )
+    if lost:
+        session.execute(sql.SQL_ROLLBACK)
+        return CascadeOutcome(dropped=False, lost=lost)
+    session.execute(sql.SQL_COMMIT)
+    return CascadeOutcome(
+        dropped=True,
+        moved=tuple(shown for key, (i, shown) in before.items() if i == index_id),
+    )
+
+
+_CASCADE_LOCK = threading.Lock()
+
+
+def _retry_delay(attempt: int) -> float:
+    """Seconds before retrying a serialization failure: exponential up to 5 s, with
+    jitter so that tasks that conflicted once do not collide again in step. Eight
+    attempts span about 20 s, long enough for a burst of concurrent DDL to pass."""
+    return min(0.2 * 2**attempt, 5.0) * random.uniform(0.5, 1.5)  # noqa: S311 - jitter, not security
+
+
+def _rollback(session: psycopg.Connection) -> None:
+    """End the session's transaction if one is still open. A failed COMMIT has already
+    ended it, and with autocommit_before_ddl off CockroachDB answers a ROLLBACK then with
+    NoActiveSqlTransaction, which would hide the error that matters."""
+    if session.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+        session.execute(sql.SQL_ROLLBACK)
 
 
 def swap_names(
@@ -580,10 +618,10 @@ def swap_names(
             session.execute(sql.SQL_COMMIT)
             return
         except psycopg.errors.SerializationFailure:
-            session.execute(sql.SQL_ROLLBACK)
+            _rollback(session)
             if attempt == SWAP_ATTEMPTS - 1:
                 raise
-            time.sleep(0.05 * 2**attempt)
+            time.sleep(_retry_delay(attempt))
         except BaseException:
-            session.execute(sql.SQL_ROLLBACK)
+            _rollback(session)
             raise

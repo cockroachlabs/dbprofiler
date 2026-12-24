@@ -581,6 +581,17 @@ def test_health_is_told_whether_the_console_has_work_running():
     assert [c["console_active"] for c in w.health.calls] == [False, True]
 
 
+def test_a_restarted_controller_with_running_tasks_can_still_find_a_quiet_window():
+    # A controller that restarts mid-run finds tasks marked running with nothing in
+    # flight. Counting them as console work kept the baseline from ever forming, so
+    # health held, the held tasks never moved, and the run stalled for hours.
+    w = World(submit=HeldRunner())
+    tid = w.control.add(_new("a"))
+    w.control.tasks_by_id[tid] = dataclasses.replace(w.control.task(tid), state="running")
+    w.tick()
+    assert w.health.calls[0]["console_active"] is False
+
+
 def test_lanes_grow_after_ten_green_minutes():
     w = World(submit=HeldRunner())
     for i in range(4):

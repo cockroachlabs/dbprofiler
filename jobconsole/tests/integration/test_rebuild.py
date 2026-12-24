@@ -190,14 +190,15 @@ def test_a_crash_while_the_copy_builds_resumes_on_the_same_job(connect):
     first = IndexRebuildExecutor(connect)
     _run_all(first, spec, _first(1))
 
-    opened = []
+    sessions = []
 
     def tracked():
         c = connect()
-        opened.append(c)
+        sessions.append(c.execute("SHOW session_id").fetchone()[0])
         return c
 
     crashed = []
+    rerun = IndexRebuildExecutor(connect)
     conn.execute("SET CLUSTER SETTING jobs.debug.pausepoints = 'newschemachanger.before.exec'")
     try:
         worker = threading.Thread(
@@ -205,26 +206,40 @@ def test_a_crash_while_the_copy_builds_resumes_on_the_same_job(connect):
             daemon=True,
         )
         worker.start()
-        rerun = IndexRebuildExecutor(connect)
         deadline = time.monotonic() + 30
         while not rerun.running_jobs(spec):
             assert time.monotonic() < deadline, "the copy's job never appeared"
             time.sleep(0.2)
-        # Kill the session that is waiting on the build, as a crash would.
-        opened[-1].cancel()
+        # End the session that is waiting on the build, as a crash would. A query cancel
+        # is not enough: it is lost when it arrives before the statement starts waiting
+        # on the job, and the statement then waits on the paused job forever.
+        conn.execute("CANCEL SESSION %s", (sessions[-1],))
         worker.join(timeout=30)
-        assert crashed and isinstance(crashed[0], psycopg.Error)
+        assert not worker.is_alive(), "the cancelled session never returned"
+        assert crashed and isinstance(crashed[0], psycopg.Error), crashed
 
         waiting = rerun.run_step(spec, "1:create_copy")
-        assert not waiting.done
-        assert len(waiting.job_ids) == 1
+        assert not waiting.done, waiting
+        assert len(waiting.job_ids) == 1, waiting
         assert not rerun.run_step(spec, "1:verify").done
     finally:
         conn.execute("RESET CLUSTER SETTING jobs.debug.pausepoints")
+    # The pausepoint asks for a pause; RESUME is refused until the job has paused.
+    _wait_for_job_status(conn, waiting.job_ids[0], "paused")
     conn.execute("RESUME JOB %s", (waiting.job_ids[0],))
 
     _run_all(rerun, spec)
     _assert_rebuilt_cleanly(conn, t, spec)
+
+
+def _wait_for_job_status(conn, job_id, status, timeout=60):
+    deadline = time.monotonic() + timeout
+    while True:
+        [(now,)] = conn.execute("SELECT status FROM [SHOW JOB %s]", (job_id,)).fetchall()
+        if now == status:
+            return
+        assert time.monotonic() < deadline, f"job {job_id} stayed {now}, never {status}"
+        time.sleep(0.2)
 
 
 def _swallow(executor, spec):

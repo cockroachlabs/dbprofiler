@@ -279,7 +279,27 @@ A rebuild run on a local three-node v25.4 cluster with a realistic schema found 
       keys each index serves; `drop_old` falls back to a guarded `CASCADE` (see the spec's
       step 6 and the open item below).
 
-## Open items
+## Fixes from the first AWS cluster test (2026-12-23)
+
+A rebuild of 1,125 indexes on 494 tables, on a three-node v25.4 cluster under a steady
+foreground load of about 1,800 QPS, found these. All tables were rebuilt and the before and
+after index checks matched.
+
+- [x] A failed `COMMIT` in the guarded `CASCADE` hid its own error. With
+      `autocommit_before_ddl` off, CockroachDB answers the `ROLLBACK` that followed with
+      NoActiveSqlTransaction (25P01). The drop and the swap now roll back only a transaction
+      that is still open, and the drop retries serialization failures as the swap does.
+- [x] Guarded drops running at once failed to serialize: their checks read catalog tables
+      that span every descriptor. The process now runs one at a time and retries with
+      jittered backoff of about 20 s in all.
+- [x] A controller restarted mid-run never went green. It counted tasks marked running as
+      console work, so no reading was quiet and no baseline formed; the run stalled for hours.
+      Only steps in flight count now.
+- [x] The crash-resume integration test could hang the suite. A query cancel is lost when it
+      arrives before the statement waits on its job, and a paused job left behind blocks
+      `DROP DATABASE`. The test ends the session instead, waits for the job to pause before
+      resuming it, and the suite's teardown cancels paused schema changes on its database.
+
 
 - **Dropping the old copy of a unique index.** A plain `DROP INDEX` is refused ("in use as
   unique constraint", 2BP01) for a unique index declared inside `CREATE TABLE` (column
@@ -294,3 +314,7 @@ A rebuild run on a local three-node v25.4 cluster with a realistic schema found 
   to a `CASCADE` that commits only if every foreign key survived and moved to the copy. A
   rebuilt copy is made by `CREATE UNIQUE INDEX`, so later a plain `DROP` of it works where
   the original's did not. Still to confirm on Cloud Advanced (Task 14).
+- **Preflight does not check USAGE on non-public schemas.** Every role has USAGE on `public`
+  but not on other schemas, so a controller user granted CREATE on all tables still fails
+  `CREATE INDEX` in a non-public schema with InsufficientPrivilege. Preflight passed; the
+  tasks failed at `create_copy`.

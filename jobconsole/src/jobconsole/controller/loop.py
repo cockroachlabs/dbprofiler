@@ -260,7 +260,10 @@ class Controller:
         verdict = self.health.evaluate(
             now,
             snap,
-            console_active=any(t.state == "running" for t in tasks),
+            # Steps in flight, not tasks marked running: a resumed task that waits for a
+            # health window runs nothing, and counting it would keep a controller that
+            # restarts mid-run from ever learning the baseline it needs to go green.
+            console_active=bool(self._inflight),
             in_blackout=any(b.start <= now < b.end for b in self.blackouts),
         )
         self._save_sample(now, snap, verdict.level)
