@@ -252,6 +252,11 @@ def approve_run(conn: psycopg.Connection, run_id: UUID) -> bool:
     return conn.execute(sql.SQL_CONTROL_APPROVE_RUN, (run_id,)).fetchone() is not None
 
 
+def resume_stopped_run(conn: psycopg.Connection, run_id: UUID) -> bool:
+    """Let a run the health rules stopped go on. False if it was not stopped."""
+    return conn.execute(sql.SQL_CONTROL_RESUME_STOPPED_RUN, (run_id,)).fetchone() is not None
+
+
 def set_cluster_health(conn: psycopg.Connection, cluster_id: UUID, level: str) -> None:
     conn.execute(sql.SQL_CONTROL_SET_CLUSTER_HEALTH, (level, cluster_id))
 

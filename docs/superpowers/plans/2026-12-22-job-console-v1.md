@@ -299,7 +299,30 @@ after index checks matched.
       arrives before the statement waits on its job, and a paused job left behind blocks
       `DROP DATABASE`. The test ends the session instead, waits for the job to pause before
       resuming it, and the suite's teardown cancels paused schema changes on its database.
+- [x] Preflight passed a user that lacked USAGE on non-public schemas. Every role has USAGE
+      on `public` but not on other schemas, so CREATE on each table was not enough there:
+      `CREATE INDEX` failed with InsufficientPrivilege at `create_copy`. Preflight now checks
+      USAGE on every schema in scope and prints `GRANT USAGE ON SCHEMA` for each one missing.
 
+### Fixes from the second AWS cluster test (2026-12-24)
+
+The second run, with the load spread over all nodes through a load balancer, was stopped by
+the health rules when one 34 GB table was paused three times. That stop worked as designed
+and found these.
+
+- [x] A stopped run could not go on. `resume` only set the desired state, and the loop
+      ignores a run that is not running, so the only way forward was a new run. Resuming a
+      stopped run now sets it running, logs who resumed it, and starts its builds' pause
+      counts over. A task an operator paused stays paused.
+- [x] Memory admission logged a `waiting` event every tick for every refused task: about
+      2,800 in 20 minutes. The reason text carries live numbers, so each one looked new. A
+      refusal is now logged again only when its kind (memory, disk, resource...) changes.
+- [x] A restarted controller had no baseline, so builds it resumed or found running were
+      judged by nothing but the absolute limits, and with builds in flight no quiet window
+      could form a new one. The learned baseline is now logged on the run, and a restarted
+      controller starts from it.
+
+## Open items
 
 - **Dropping the old copy of a unique index.** A plain `DROP INDEX` is refused ("in use as
   unique constraint", 2BP01) for a unique index declared inside `CREATE TABLE` (column
@@ -314,7 +337,3 @@ after index checks matched.
   to a `CASCADE` that commits only if every foreign key survived and moved to the copy. A
   rebuilt copy is made by `CREATE UNIQUE INDEX`, so later a plain `DROP` of it works where
   the original's did not. Still to confirm on Cloud Advanced (Task 14).
-- **Preflight does not check USAGE on non-public schemas.** Every role has USAGE on `public`
-  but not on other schemas, so a controller user granted CREATE on all tables still fails
-  `CREATE INDEX` in a non-public schema with InsufficientPrivilege. Preflight passed; the
-  tasks failed at `create_copy`.

@@ -100,6 +100,13 @@ class FakeRepo:
         self.runs[run_id] = _replace(r, state="running")
         return True
 
+    def resume_stopped_run(self, run_id: uuid.UUID) -> bool:
+        r = self.runs[run_id]
+        if r.state != "stopped":
+            return False
+        self.runs[run_id] = _replace(r, state="running", desired_state="running")
+        return True
+
     def set_run_desired_state(self, run_id: uuid.UUID, state: str) -> None:
         model.check_run_desired_state(state)
         self.runs[run_id] = _replace(self.runs[run_id], desired_state=state)

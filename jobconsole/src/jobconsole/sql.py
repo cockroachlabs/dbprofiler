@@ -392,6 +392,11 @@ SELECT id, cluster_id, name, kind, policy, state, desired_state, created_at
 SQL_CONTROL_APPROVE_RUN = (
     "UPDATE runs SET state = 'running' WHERE id = %s AND state = 'planned' RETURNING id"
 )
+SQL_CONTROL_RESUME_STOPPED_RUN = """
+UPDATE runs SET state = 'running', desired_state = 'running'
+ WHERE id = %s AND state = 'stopped'
+RETURNING id
+"""
 
 SQL_CONTROL_INSERT_USER = "INSERT INTO users (name, password_hash, role) VALUES (%s, %s, %s)"
 SQL_CONTROL_GET_USER = "SELECT name, password_hash, role FROM users WHERE name = %s"
@@ -770,7 +775,8 @@ SELECT t.table_id,
        t.schema_name,
        t.name,
        COALESCE(bool_or(p.privilege_type IN ('CREATE', 'ALL')), false) AS can_create,
-       COALESCE(bool_or(p.privilege_type IN ('SELECT', 'ALL')), false) AS can_select
+       COALESCE(bool_or(p.privilege_type IN ('SELECT', 'ALL')), false) AS can_select,
+       has_schema_privilege(t.schema_name, 'USAGE') AS can_use_schema
   FROM crdb_internal.tables AS t
   JOIN pg_catalog.pg_class AS c
     ON c.oid = t.table_id::OID
@@ -803,6 +809,7 @@ SELECT id::STRING, label, schedule_status, next_run, recurrence, backup_type
 SQL_GRANT_SYSTEM_PRIVILEGE = "GRANT SYSTEM {privilege} TO {user};"
 SQL_GRANT_TABLE_PRIVILEGES = "GRANT {privileges} ON TABLE {table} TO {user};"
 SQL_GRANT_SCHEMA_TABLE_PRIVILEGES = "GRANT {privileges} ON ALL TABLES IN SCHEMA {schema} TO {user};"
+SQL_GRANT_SCHEMA_USAGE = "GRANT USAGE ON SCHEMA {schema} TO {user};"
 SQL_ALTER_ROLE_READ_WRITE = "ALTER ROLE {user} SET default_transaction_read_only = false;"
 
 GRANTABLE_SYSTEM_PRIVILEGES = (
@@ -843,6 +850,12 @@ def grant_schema_table_privileges(
         privileges=_table_privileges(privileges),
         schema=f"{sql_ident(database)}.{sql_ident(schema)}",
         user=sql_ident(user),
+    )
+
+
+def grant_schema_usage(database: str, schema: str, user: str) -> str:
+    return SQL_GRANT_SCHEMA_USAGE.format(
+        schema=f"{sql_ident(database)}.{sql_ident(schema)}", user=sql_ident(user)
     )
 
 

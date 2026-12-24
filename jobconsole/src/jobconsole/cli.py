@@ -95,7 +95,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, text in (
         ("approve", "approve a run's dry-run plan"),
         ("run", "run the controller for a run until it ends"),
-        ("resume", "let a held or paused run go on"),
+        ("resume", "let a held, paused or stopped run go on"),
         ("cancel", "end a run for good"),
     ):
         cmd = sub.add_parser(name, help=text)

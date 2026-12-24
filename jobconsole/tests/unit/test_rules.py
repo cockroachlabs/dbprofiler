@@ -579,3 +579,12 @@ def test_health_rules_hold_until_the_baseline_window_completes():
     monitor.observe_quiet(60, snap, rates, in_blackout=False, console_active=False)
     assert monitor.baseline is not None
     assert monitor.evaluate(snap, rates).level == "green"
+
+
+def test_a_restored_baseline_is_used_at_once_and_never_replaces_one_learned():
+    monitor = rules.HealthRules(POLICY)
+    assert monitor.baseline is None
+    monitor.restore_baseline(BASELINE)
+    assert monitor.baseline == BASELINE
+    monitor.restore_baseline(rules.Baseline(0.5, 1.0, 0.0))
+    assert monitor.baseline == BASELINE

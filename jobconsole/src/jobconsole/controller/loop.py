@@ -3,8 +3,8 @@
 Each tick it reads health, the run and its tasks, and acts:
 
 1. Take or renew the cluster lease. Without it, do nothing.
-2. Read the run. A planned run waits for its plan to be approved; a stopped,
-   cancelled or finished run does nothing more.
+2. Read the run. A planned run waits for its plan to be approved; a stopped run waits
+   for a person to resume it; a cancelled or finished run does nothing more.
 3. Judge health and record the level when it changes.
 4. Collect the steps that finished since the last tick.
 5. Reconcile what operators asked for: a cancelled run or task, a paused run or task,
@@ -34,7 +34,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
@@ -47,7 +47,7 @@ from jobconsole.controller import admission
 from jobconsole.controller.lanes import LANE_ORDER, Lanes
 from jobconsole.health import metrics
 from jobconsole.health.metrics import Snapshot
-from jobconsole.health.rules import HealthRules, Verdict
+from jobconsole.health.rules import Baseline, HealthRules, Verdict
 from jobconsole.processors.base import (
     HEALTH_WINDOW_SECONDS,
     Executor,
@@ -127,6 +127,9 @@ class Target(Protocol):
 
 
 class Health(Protocol):
+    @property
+    def baseline(self) -> Baseline | None: ...
+    def restore_baseline(self, baseline: Baseline) -> None: ...
     def evaluate(
         self, now: float, snap: Snapshot, *, console_active: bool, in_blackout: bool
     ) -> Verdict: ...
@@ -205,6 +208,7 @@ class Controller:
         self._waiting: dict[UUID, tuple[str, ...]] = {}
         self._ramp_started: dict[UUID, float] = {}  # backfill task -> when it was admitted
         self._pause_counts: dict[UUID, int] | None = None
+        self._baseline_logged = False
         self._episode: _Episode | None = None
         self._level: str | None = None
         # The reading behind the last saved health sample, and when it was saved.
@@ -267,6 +271,10 @@ class Controller:
             in_blackout=any(b.start <= now < b.end for b in self.blackouts),
         )
         self._save_sample(now, snap, verdict.level)
+        if not self._baseline_logged and self.health.baseline is not None:
+            # Logged so a restarted controller judges health from it at once.
+            c.append_event(None, "baseline", asdict(self.health.baseline))
+            self._baseline_logged = True
         if verdict.level != self._level:
             self._level = verdict.level
             c.set_health(verdict.level)
@@ -343,14 +351,20 @@ class Controller:
         self._sampled_at = now
 
     def _seed(self, events: Sequence[model.Event], tasks: Iterable[model.Task]) -> None:
-        """Rebuild what a restart lost from the event log: health pause counts, and
-        which running tasks gave back their lane slot or are still waiting out a window.
-        A window that was under way starts again: never skipped, at worst repeated."""
+        """Rebuild what a restart lost from the event log: the health baseline, health
+        pause counts since a person last resumed a stopped run, and which running tasks
+        gave back their lane slot or are still waiting out a window. A window that was
+        under way starts again: never skipped, at worst repeated."""
         self._pause_counts = {}
         last: dict[UUID, str] = {}
         windowed: set[UUID] = set()
         for e in events:
             if e.task_id is None:
+                if e.kind == "run_resumed":
+                    self._pause_counts = {}
+                elif e.kind == "baseline":
+                    self.health.restore_baseline(Baseline(**e.detail))
+                    self._baseline_logged = True
                 continue
             last[e.task_id] = e.kind
             if e.kind == "held_for_health_window" and e.detail.get("release_slot"):
@@ -625,6 +639,7 @@ class Controller:
         self._event(None, "stopped", {"reason": reason, "restored": restored})
         self._alert(f"Run stopped: {reason}")
         self._episode = None
+        self._pause_counts = None  # read again from the log if a person resumes the run
 
     @staticmethod
     def _to_restore(tasks: Sequence[model.Task]) -> list[model.Task]:
@@ -750,8 +765,11 @@ class Controller:
             )
             if not decision.admitted:
                 queued[t.size_class] = queued.get(t.size_class, 0) + sizing.est_seconds
-                if self._waiting.get(t.id) != decision.reasons:
-                    self._waiting[t.id] = decision.reasons
+                # Log a refusal when its kind changes, not its numbers: memory and
+                # disk readings move every tick, and each would otherwise be news.
+                kinds = tuple(r.split(":", 1)[0] for r in decision.reasons)
+                if self._waiting.get(t.id) != kinds:
+                    self._waiting[t.id] = kinds
                     self._event(t, "waiting", {"reasons": list(decision.reasons)})
                 continue
             self._waiting.pop(t.id, None)
@@ -961,3 +979,10 @@ class RulesHealth:
             now, snap, rates, in_blackout=in_blackout, console_active=console_active
         )
         return self.rules.evaluate(snap, rates)
+
+    @property
+    def baseline(self) -> Baseline | None:
+        return self.rules.baseline
+
+    def restore_baseline(self, baseline: Baseline) -> None:
+        self.rules.restore_baseline(baseline)

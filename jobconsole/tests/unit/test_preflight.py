@@ -232,6 +232,36 @@ def test_unreadable_table_privileges_fail():
     report = pf.evaluate(_facts(tables=None))
     assert _check(report, "privilege CREATE").status == "fail"
     assert _check(report, "privilege SELECT").status == "fail"
+    assert _check(report, "privilege USAGE").status == "fail"
+
+
+def test_usage_on_every_schema_in_scope_passes():
+    check = _check(pf.evaluate(_facts()), "privilege USAGE")
+    assert check.status == "pass"
+    assert "2 schemas" in check.detail
+
+
+def test_a_schema_without_usage_fails_with_its_grant():
+    # Every role has USAGE on public, but not on other schemas. CREATE on each table is
+    # not enough there: CREATE INDEX fails with InsufficientPrivilege, as a rebuild on a
+    # cluster with non-public schemas found after preflight had passed.
+    tables = (
+        pf.TablePrivileges(110, "public", "orders", True, True),
+        pf.TablePrivileges(112, "audit", "log", True, True, can_use_schema=False),
+        pf.TablePrivileges(113, "audit", "seen", True, True, can_use_schema=False),
+    )
+    report = pf.evaluate(_facts(tables=tables))
+    check = _check(report, "privilege USAGE")
+    assert check.status == "fail"
+    assert "1 of 2 schemas" in check.detail and "app.audit" in check.detail
+    assert report.fixes == ["GRANT USAGE ON SCHEMA app.audit TO jobconsole_ctl;"]
+    assert not report.ok
+
+
+def test_schema_usage_grants_quote_names_that_need_it():
+    tables = (pf.TablePrivileges(110, "Sales Data", "orders", True, True, can_use_schema=False),)
+    report = pf.evaluate(_facts(database="app-db", tables=tables))
+    assert report.fixes == ['GRANT USAGE ON SCHEMA "app-db"."Sales Data" TO jobconsole_ctl;']
 
 
 def test_a_database_with_no_tables_in_scope_warns():
@@ -457,7 +487,7 @@ def _answers(**overrides):
         sql.SQL_PREFLIGHT_IDENTITY: [("jobconsole_ctl", "app", VERSION, False)],
         sql.SQL_PREFLIGHT_SESSION: [("on", "off", "0")],
         sql.SQL_PREFLIGHT_SYSTEM_PRIVILEGES: [(p, True) for p in pf.SYSTEM_PRIVILEGES],
-        sql.SQL_PREFLIGHT_TABLE_PRIVILEGES: [(110, "public", "orders", True, False)],
+        sql.SQL_PREFLIGHT_TABLE_PRIVILEGES: [(110, "audit", "orders", True, False, False)],
         sql.SQL_PREFLIGHT_BACKFILL_BUFFER: [("512 MiB",)],
         sql.SQL_PLANNER_CLUSTER_AUTO_STATS: [(True,)],
         sql.SQL_PREFLIGHT_BACKUP_SCHEDULES: [
@@ -478,7 +508,7 @@ def test_read_facts_gathers_each_fact():
     assert facts.is_admin is False
     assert facts.session == FACTS.session
     assert facts.system_privileges == dict.fromkeys(pf.SYSTEM_PRIVILEGES, True)
-    assert facts.tables == (pf.TablePrivileges(110, "public", "orders", True, False),)
+    assert facts.tables == (pf.TablePrivileges(110, "audit", "orders", True, False, False),)
     assert facts.settings == {"backfill_buffer": "512 MiB", "cluster_auto_stats": True}
     assert facts.backups == (
         pf.BackupSchedule("1238", "nightly", "ACTIVE", None, "0 2 * * *", "FULL"),

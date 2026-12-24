@@ -8,12 +8,14 @@ import uuid
 from concurrent.futures import Future
 from datetime import UTC, datetime
 
+import pytest
+
 from jobconsole import model
 from jobconsole.controller import loop as lp
 from jobconsole.controller.admission import AdmissionPolicy, Blackout
 from jobconsole.controller.lanes import Lanes
 from jobconsole.health.metrics import NodeSample, Snapshot, StoreSample
-from jobconsole.health.rules import Finding, Verdict
+from jobconsole.health.rules import Baseline, Finding, Verdict
 from jobconsole.processors.base import StepError, StepResult
 from jobconsole.processors.index_rebuild.executor import RestoreIncomplete
 from jobconsole.sizing import GB, Sizing
@@ -233,6 +235,10 @@ class FakeHealth:
     def __init__(self) -> None:
         self.verdict = Verdict("green", "Healthy")
         self.calls: list[dict] = []
+        self.baseline: Baseline | None = None
+
+    def restore_baseline(self, baseline: Baseline) -> None:
+        self.baseline = self.baseline or baseline
 
     def set(self, level: str, reason: str = "", metric: str = "cpu") -> None:
         reason = reason or f"{level} reading"
@@ -522,6 +528,21 @@ def test_a_refused_task_logs_why_once_until_the_reason_changes():
     assert waiting[0].detail == {"reasons": ["Memory: no node has reported its memory yet"]}
 
 
+def test_a_refused_task_logs_again_only_when_the_kind_of_reason_changes():
+    # Memory moves every tick, and so do the numbers in its reason: one event, not one
+    # per tick. A refusal of another kind (disk) is news and is logged.
+    w = World()
+    tid = w.control.add(_new("a", backfill=True, disk=5 * GB))
+    for gb in (60, 61, 62):
+        w.target.snap = Snapshot(status="ok", nodes=(_node(rss=gb * GB),), stores=(_store(),))
+        w.tick()
+    w.target.snap = Snapshot(status="ok", nodes=(_node(),), stores=(_store(available=30 * GB),))
+    w.tick()
+    waiting = [e for e in w.control.events if e.kind == "waiting" and e.task_id == tid]
+    assert [e.detail["reasons"][0].split(":")[0] for e in waiting] == ["Memory", "Disk"]
+    assert "would reach" in waiting[0].detail["reasons"][0]
+
+
 def test_builds_admitted_within_the_ramp_window_count_against_memory():
     # 8 GB node using 4 GB: room under 80% (6.4 GB) for two 1 GiB builds, not three.
     w = World(submit=HeldRunner())
@@ -681,6 +702,26 @@ def test_a_window_between_two_builds_of_one_table_keeps_the_lane_slot():
     assert w.control.task(a).state == "succeeded"
     w.tick(2)
     assert w.control.task(b).state == "succeeded"
+
+
+def test_the_baseline_is_logged_once_and_a_restarted_controller_starts_from_it():
+    # Without it, a restart judges resumed and running builds by no baseline at all
+    # until ten quiet minutes come, which builds in flight never allow.
+    w = _waiting_world()
+    w.tick()
+    assert "baseline" not in w.control.kinds()
+    w.health.baseline = Baseline(p99_seconds=0.017, qps=1800.0, contended_per_s=2.0)
+    w.tick(3)
+    logged = [e for e in w.control.events if e.kind == "baseline"]
+    assert [e.detail for e in logged] == [
+        {"p99_seconds": 0.017, "qps": 1800.0, "contended_per_s": 2.0}
+    ]
+    w.health = FakeHealth()
+    w.health.set("hold")
+    w.controller = w.make()
+    w.tick()
+    assert w.health.baseline == Baseline(0.017, 1800.0, 2.0)
+    assert len([e for e in w.control.events if e.kind == "baseline"]) == 1
 
 
 def test_a_restarted_controller_keeps_a_slot_that_was_not_given_back():
@@ -927,6 +968,53 @@ def test_pause_counts_survive_a_restart():
     w.health.set("pause")
     w.tick()
     assert w.control.run_state == "stopped"
+
+
+def _stopped_by_three_pauses(w):
+    h, s = _running_pair(w)
+    for _ in range(2):
+        w.health.set("pause")
+        w.tick()
+        w.health.set("green")
+        w.tick(12)
+    w.health.set("pause")
+    w.tick()
+    assert w.control.run_state == "stopped"
+    return h, s
+
+
+def _person_resumes(w):
+    """What the service does when a person resumes a stopped run."""
+    w.control.run_state = "running"
+    w.control.append_event(None, "run_resumed", {"reason": "looked at it"})
+
+
+def test_a_resumed_stopped_run_goes_on_and_holds_tasks_a_person_paused():
+    w = World(submit=HeldRunner())
+    h, s = _stopped_by_three_pauses(w)
+    w.control.tasks_by_id[h] = dataclasses.replace(w.control.task(h), desired_state="paused")
+    w.health.set("green")
+    assert w.tick() == "stopped"  # still stopped until a person resumes it
+    _person_resumes(w)
+    w.tick()
+    assert w.control.task(s).state == "running"
+    assert w.control.task(h).state == "paused"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_person_resuming_a_stopped_run_starts_the_pause_counts_over(restart):
+    w = World(submit=HeldRunner())
+    h, _ = _stopped_by_three_pauses(w)
+    if restart:
+        w.controller = w.make(submit=HeldRunner())
+    _person_resumes(w)
+    w.health.set("green")
+    w.tick()
+    assert w.control.task(h).state == "running"
+    w.health.set("pause")
+    w.tick()  # the build's first pause since the resume, not its fourth
+    assert w.control.run_state == "running"
+    assert w.control.task(h).state == "paused"
 
 
 def test_nothing_new_is_admitted_during_a_pause_episode():

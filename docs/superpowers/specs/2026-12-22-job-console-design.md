@@ -249,13 +249,17 @@ seconds old counts as a hold, and so does a metrics query that times out.
 
 Also: live nodes, free disk (`capacity.available`) against a floor, and round-trip time
 (logged only). A pause needs two bad readings in a row. The P99 limit defaults to 1.5x
-baseline or baseline + 20 ms, whichever is higher, and can be set directly.
+baseline or baseline + 20 ms, whichever is higher, and can be set directly. The baseline is
+learned once per run, from the first 10 quiet minutes, and logged: a restarted controller
+starts from it.
 
 Levels: **green** (admit, grow), **hold** (start nothing new), **pause** (pause running work,
 heaviest first), **stop** (a node is down or disk is under the floor: pause all, alert, wait).
 
 When a pause triggers: re-check up to 3 times (2 minutes apart, 5 for disk I/O), resume if
 healthy, otherwise stop. The same build paused 3 times also stops the run.
+A stopped run waits for a person. Resuming it lets it go on, holding any task an operator
+paused, and its builds' pause counts start over.
 
 ### Lanes
 
@@ -336,6 +340,7 @@ The console never changes cluster settings and never touches jobs it did not sta
 |---|---|---|
 | CREATE | Each table in scope | Index DDL and the table's automatic-statistics setting |
 | SELECT | Each table in scope | `CREATE STATISTICS` and optional row-count checks |
+| USAGE | Each schema in scope other than `public` | Index DDL there (every role has it on `public`) |
 | VIEWACTIVITY | System | Span stats, statement statistics |
 | VIEWCLUSTERMETADATA | System | `kv_node_status` and `kv_store_status` |
 | VIEWCLUSTERSETTING | System | Backfill buffer and statistics settings |

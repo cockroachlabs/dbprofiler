@@ -7,8 +7,9 @@ It checks:
 - session     the user's session defaults let the console write (not read-only), and
               notes autocommit_before_ddl and any default statement timeout
 - user        the user is not an admin: the console needs only the privileges below
-- privileges  each system privilege in the spec's table, and CREATE and SELECT on every
-              table in scope; each missing one comes with the exact GRANT that fixes it
+- privileges  each system privilege in the spec's table, CREATE and SELECT on every
+              table in scope, and USAGE on every schema they are in; each missing one
+              comes with the exact GRANT that fixes it
 - metrics     node and store metrics are readable over SQL and every node reports
 - disk        every store has more free space than the floor
 - settings    the backfill buffer and automatic-statistics settings are readable
@@ -75,6 +76,9 @@ class TablePrivileges:
     name: str
     can_create: bool
     can_select: bool
+    # USAGE on the table's schema. Every role has it on public, not on other schemas, and
+    # without it CREATE on the table is not enough for CREATE INDEX.
+    can_use_schema: bool = True
 
 
 @dataclass(frozen=True)
@@ -182,7 +186,8 @@ def read_facts(conn: psycopg.Connection) -> Facts:
         None
         if rows is None
         else tuple(
-            TablePrivileges(int(r[0]), str(r[1]), str(r[2]), bool(r[3]), bool(r[4])) for r in rows
+            TablePrivileges(int(r[0]), str(r[1]), str(r[2]), bool(r[3]), bool(r[4]), bool(r[5]))
+            for r in rows
         )
     )
 
@@ -340,6 +345,37 @@ def _system_privileges(facts: Facts) -> list[Check]:
     return checks
 
 
+SCHEMA_USAGE_NEED = "index DDL on tables outside the public schema"
+
+
+def _schema_usage(facts: Facts, scope: Collection[int] | None) -> Check:
+    if facts.tables is None:
+        return Check(
+            "privilege USAGE",
+            "fail",
+            f"schema privileges could not be read; needed for {SCHEMA_USAGE_NEED}",
+        )
+    tables = [t for t in facts.tables if scope is None or t.table_id in scope]
+    if not tables:
+        return Check("privilege USAGE", "warn", "no tables in scope to check")
+    schemas = sorted({t.schema for t in tables})
+    missing = sorted({t.schema for t in tables if not t.can_use_schema})
+    if not missing:
+        detail = f"held on all {len(schemas)} schemas in scope; needed for {SCHEMA_USAGE_NEED}"
+        return Check("privilege USAGE", "pass", detail)
+    names = ", ".join(
+        f"{sql.display_ident(facts.database)}.{sql.display_ident(s)}" for s in missing[:5]
+    )
+    more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
+    return Check(
+        "privilege USAGE",
+        "fail",
+        f"missing on {len(missing)} of {len(schemas)} schemas in scope ({names}{more}); "
+        f"needed for {SCHEMA_USAGE_NEED}",
+        tuple(sql.grant_schema_usage(facts.database, s, facts.user) for s in missing),
+    )
+
+
 def _table_privileges(facts: Facts, scope: Collection[int] | None) -> list[Check]:
     if facts.tables is None:
         return [
@@ -480,6 +516,7 @@ def evaluate(
         _user(facts),
         *_system_privileges(facts),
         *_table_privileges(facts, scope),
+        _schema_usage(facts, scope),
         _metrics(snap),
         _disk(snap, disk_free_floor),
         settings,

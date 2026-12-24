@@ -169,6 +169,34 @@ def test_removing_a_table_privilege_makes_preflight_name_it(target, privilege):
     assert _check(_settled_report(target), f"privilege {privilege}").status == "pass"
 
 
+def test_a_schema_without_usage_makes_preflight_name_it(target):
+    """CREATE on a table outside public is not enough without USAGE on its schema:
+    CREATE INDEX fails. Preflight must say so, and its GRANT must fix it."""
+    database, user = target
+    with _admin() as admin:
+        admin.execute(f'CREATE SCHEMA "{database}".pv_audit')
+        admin.execute(f'CREATE TABLE "{database}".pv_audit.log (id INT PRIMARY KEY, v INT)')
+        admin.execute(f'GRANT CREATE, SELECT ON TABLE "{database}".pv_audit.log TO "{user}"')
+    try:
+        # The failure this check guards against.
+        with _as_user(target) as conn, pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("CREATE INDEX pv_audit_log_v ON pv_audit.log (v)")
+        report = _settled_report(target)
+        check = _check(report, "privilege USAGE")
+        assert check.status == "fail"
+        assert "1 of 2 schemas" in check.detail and f"{database}.pv_audit" in check.detail
+        fix = f"GRANT USAGE ON SCHEMA {database}.pv_audit TO {user};"
+        assert report.fixes == [fix]
+        with _admin() as admin:
+            admin.execute(fix)
+        assert _check(_settled_report(target), "privilege USAGE").status == "pass"
+        with _as_user(target) as conn:
+            conn.execute("CREATE INDEX pv_audit_log_v ON pv_audit.log (v)")
+    finally:
+        with _admin() as admin:
+            admin.execute(f'DROP SCHEMA IF EXISTS "{database}".pv_audit CASCADE')
+
+
 def test_a_user_with_the_documented_privileges_runs_a_full_rebuild(target, conn):
     """Plan, profile and rebuild entirely as the least-privileged user; only the
     control database (the suite's own) is written as root."""

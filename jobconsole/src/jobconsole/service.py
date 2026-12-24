@@ -92,6 +92,7 @@ class Repo(Protocol):
     def get_run_info(self, run_id: UUID) -> model.RunInfo: ...
     def list_runs(self, cluster_id: UUID | None) -> list[model.RunInfo]: ...
     def approve_run(self, run_id: UUID) -> bool: ...
+    def resume_stopped_run(self, run_id: UUID) -> bool: ...
     def set_run_desired_state(self, run_id: UUID, state: str) -> None: ...
     def write_plan(self, run_id: UUID, plan: Plan) -> Sequence[UUID]: ...
     def list_run_tasks(self, run_id: UUID) -> list[model.Task]: ...
@@ -173,6 +174,9 @@ class StoreRepo:
 
     def approve_run(self, run_id: UUID) -> bool:
         return self._do(store.approve_run, run_id)
+
+    def resume_stopped_run(self, run_id: UUID) -> bool:
+        return self._do(store.resume_stopped_run, run_id)
 
     def set_run_desired_state(self, run_id: UUID, state: str) -> None:
         self._do(store.set_run_desired_state, run_id, state)
@@ -511,6 +515,15 @@ class Console:
         run = self._found(self.repo.get_run_info, run_id)
         if run.state in ("finished", "cancelled"):
             raise Conflict(f"the run is {run.state}")
+        # The health rules stopped this run and it waits for a person: resuming it is
+        # that person saying they have looked. Its builds' pause counts start over.
+        if state == "running" and run.state == "stopped" and self.repo.resume_stopped_run(run_id):
+            detail = {"reason": reason}
+            self.repo.append_event(
+                run_id, None, actor=actor.name, kind="run_resumed", detail=detail
+            )
+            self._audit(actor, "resume_stopped_run", f"run:{run_id}", detail)
+            return
         self.repo.set_run_desired_state(run_id, state)
         detail = {"state": state, "reason": reason}
         self.repo.append_event(run_id, None, actor=actor.name, kind="desired_state", detail=detail)

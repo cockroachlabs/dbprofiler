@@ -251,6 +251,11 @@ def test_runs_are_listed_and_approved_only_once(conn):
     assert store.approve_run(conn, run) is True
     assert store.approve_run(conn, run) is False
     assert store.get_run_info(conn, run).state == "running"
+    assert store.resume_stopped_run(conn, run) is False  # running, not stopped
+    store.set_run_state(conn, run, "stopped")
+    assert store.resume_stopped_run(conn, run) is True
+    info = store.get_run_info(conn, run)
+    assert (info.state, info.desired_state) == ("running", "running")
 
 
 def test_a_task_behind_a_closed_gate_is_not_ready_until_it_opens(conn):

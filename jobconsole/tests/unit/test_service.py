@@ -247,6 +247,25 @@ def test_cancelling_a_run_or_task_is_an_admins(console, repo, run_id):
     assert repo.runs[run_id].desired_state == "cancelled"
 
 
+def test_resuming_a_stopped_run_sets_it_running_and_logs_who_looked(console, repo, run_id):
+    console.approve_run(ADMIN, run_id)
+    repo.runs[run_id] = model.RunInfo(**{**repo.runs[run_id].__dict__, "state": "stopped"})
+    console.set_run_desired(OPERATOR, run_id, "running", reason="held the hot table back")
+    assert (repo.runs[run_id].state, repo.runs[run_id].desired_state) == ("running", "running")
+    last = repo.list_events(run_id)[-1]
+    assert (last.task_id, last.actor, last.kind) == (None, "otto", "run_resumed")
+    assert last.detail == {"reason": "held the hot table back"}
+    assert repo.audit[-1]["action"] == "resume_stopped_run"
+
+
+@pytest.mark.parametrize("state", ["held", "paused"])
+def test_a_stopped_run_stays_stopped_when_only_held_or_paused(console, repo, run_id, state):
+    console.approve_run(ADMIN, run_id)
+    repo.runs[run_id] = model.RunInfo(**{**repo.runs[run_id].__dict__, "state": "stopped"})
+    console.set_run_desired(OPERATOR, run_id, state)
+    assert repo.runs[run_id].state == "stopped"
+
+
 def test_a_finished_run_takes_no_more_requests(console, repo, run_id):
     repo.runs[run_id] = model.RunInfo(**{**repo.runs[run_id].__dict__, "state": "finished"})
     with pytest.raises(Conflict):

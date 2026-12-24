@@ -412,6 +412,11 @@ class HealthRules:
     def baseline(self) -> Baseline | None:
         return self._window.baseline
 
+    def restore_baseline(self, baseline: Baseline) -> None:
+        """Start from a baseline learned earlier in the run; a learned one is kept."""
+        if self._window.baseline is None:
+            self._window.baseline = baseline
+
     def observe_quiet(
         self,
         ts: float,
