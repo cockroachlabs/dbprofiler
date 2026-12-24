@@ -21,7 +21,7 @@ import dataclasses
 import os
 import socket
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar
 from uuid import UUID
@@ -33,7 +33,7 @@ from jobconsole.control import store
 from jobconsole.controller import loop as lp
 from jobconsole.controller.admission import AdmissionPolicy
 from jobconsole.controller.lanes import Lanes
-from jobconsole.health.rules import HealthRules, Thresholds
+from jobconsole.health.rules import HealthRules, Thresholds, with_overrides
 from jobconsole.processors.index_rebuild import planner
 from jobconsole.processors.index_rebuild.executor import IndexRebuildExecutor
 from jobconsole.processors.index_rebuild.planner import Plan
@@ -94,6 +94,7 @@ class Repo(Protocol):
     def approve_run(self, run_id: UUID) -> bool: ...
     def resume_stopped_run(self, run_id: UUID) -> bool: ...
     def set_run_desired_state(self, run_id: UUID, state: str) -> None: ...
+    def set_run_policy(self, run_id: UUID, policy: dict[str, Any]) -> None: ...
     def write_plan(self, run_id: UUID, plan: Plan) -> Sequence[UUID]: ...
     def list_run_tasks(self, run_id: UUID) -> list[model.Task]: ...
     def list_edges(self, run_id: UUID) -> list[tuple[UUID, UUID]]: ...
@@ -180,6 +181,9 @@ class StoreRepo:
 
     def set_run_desired_state(self, run_id: UUID, state: str) -> None:
         self._do(store.set_run_desired_state, run_id, state)
+
+    def set_run_policy(self, run_id: UUID, policy: dict[str, Any]) -> None:
+        self._do(store.set_run_policy, run_id, policy)
 
     def write_plan(self, run_id: UUID, plan: Plan) -> Sequence[UUID]:
         return self._do(planner.write_plan, run_id, plan)
@@ -529,6 +533,24 @@ class Console:
         self.repo.append_event(run_id, None, actor=actor.name, kind="desired_state", detail=detail)
         self._audit(actor, "set_run_desired_state", f"run:{run_id}", detail)
 
+    def set_run_thresholds(
+        self, actor: User, run_id: UUID, changes: Mapping[str, Any], reason: str = ""
+    ) -> None:
+        """Change a run's thresholds while it goes on: its controller applies them at its
+        next tick. None takes an override away. Checked against the bounds before
+        anything is saved; only an admin may change them, and each change is logged."""
+        self._require(actor, "change_thresholds")
+        run = self._found(self.repo.get_run_info, run_id)
+        if run.state in ("finished", "cancelled"):
+            raise Conflict(f"the run is {run.state}")
+        overrides = {**(run.policy.get("thresholds") or {}), **changes}
+        overrides = {k: v for k, v in overrides.items() if v is not None}
+        with_overrides(Thresholds(), overrides)  # raises ValueError naming what is refused
+        self.repo.set_run_policy(run_id, {**run.policy, "thresholds": overrides})
+        detail = {"changes": dict(changes), "reason": reason}
+        self.repo.append_event(run_id, None, actor=actor.name, kind="thresholds", detail=detail)
+        self._audit(actor, "set_run_thresholds", f"run:{run_id}", detail)
+
     def set_task_desired(self, actor: User, task_id: UUID, state: str, reason: str = "") -> None:
         model.check_desired_state(state)
         self._require(actor, "cancel" if state == "cancelled" else "pause")
@@ -551,13 +573,16 @@ class Console:
         run = self._found(self.repo.get_run_info, run_id)
         tasks = self.repo.list_run_tasks(run_id)
         cluster = self.repo.get_cluster(run.cluster_id)
+        overrides = run.policy.get("thresholds") or {}
         return jsonable(run) | {
             "task_counts": dict(Counter(t.state for t in tasks)),
             "health_level": cluster.health_level,
             "cluster_name": cluster.name,
             "lanes": _lanes(self.repo.list_events(run_id)),
-            # The controller runs with the default thresholds (service.build_controller).
-            "thresholds": _thresholds(Thresholds()),
+            # The defaults (service.build_controller) with the run's overrides, which its
+            # controller applies live.
+            "thresholds": _thresholds(with_overrides(Thresholds(), overrides)),
+            "threshold_overrides": overrides,
             "health_window_seconds": lp.LoopPolicy().health_window_seconds,
         }
 

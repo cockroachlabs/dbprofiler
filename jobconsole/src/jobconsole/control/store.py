@@ -216,12 +216,16 @@ def fail_task(conn: psycopg.Connection, task_id: UUID, error: str) -> None:
     conn.execute(sql.SQL_CONTROL_FAIL_TASK, (error, task_id))
 
 
-def get_run(conn: psycopg.Connection, run_id: UUID) -> tuple[str, str | None]:
-    """(state, desired_state) of a run."""
+def get_run(conn: psycopg.Connection, run_id: UUID) -> tuple[str, str | None, dict[str, Any]]:
+    """(state, desired_state, policy) of a run."""
     row = conn.execute(sql.SQL_CONTROL_GET_RUN, (run_id,)).fetchone()
     if row is None:
         raise KeyError(run_id)
-    return row[0], row[1]
+    return row[0], row[1], row[2] or {}
+
+
+def set_run_policy(conn: psycopg.Connection, run_id: UUID, policy: dict[str, Any]) -> None:
+    conn.execute(sql.SQL_CONTROL_SET_RUN_POLICY, (Jsonb(policy), run_id))
 
 
 def set_run_state(conn: psycopg.Connection, run_id: UUID, state: str) -> None:

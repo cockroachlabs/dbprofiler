@@ -438,3 +438,57 @@ def test_other_jobs_on_an_unreachable_target_name_only_the_driver_class(repo, cl
     assert "OperationalError" in str(e.value)
     for text in (str(e.value), caplog.text):
         assert PLANTED not in text and "example-password" not in text
+
+
+# --- thresholds changed while a run goes on -------------------------------------------
+
+
+def test_an_admin_changes_thresholds_on_a_running_run_and_it_is_logged(console, repo, run_id):
+    console.approve_run(ADMIN, run_id)
+    console.set_run_thresholds(
+        ADMIN, run_id, {"p99_limit_seconds": 0.075}, reason="no worse than the full backup"
+    )
+    console.set_run_thresholds(ADMIN, run_id, {"cpu_pause": 0.95})
+    assert repo.runs[run_id].policy["thresholds"] == {"p99_limit_seconds": 0.075, "cpu_pause": 0.95}
+    last = repo.list_events(run_id)[-2]
+    assert (last.task_id, last.actor, last.kind) == (None, "ada", "thresholds")
+    assert last.detail == {
+        "changes": {"p99_limit_seconds": 0.075},
+        "reason": "no worse than the full backup",
+    }
+    assert repo.audit[-1]["action"] == "set_run_thresholds"
+    shown = console.run(ADMIN, run_id)
+    assert shown["thresholds"]["p99_limit_seconds"] == 0.075
+    assert shown["thresholds"]["cpu"]["pause"] == 0.95
+    assert shown["threshold_overrides"] == {"p99_limit_seconds": 0.075, "cpu_pause": 0.95}
+
+
+def test_none_takes_an_override_away(console, repo, run_id):
+    console.set_run_thresholds(ADMIN, run_id, {"p99_limit_seconds": 0.075, "cpu_pause": 0.95})
+    console.set_run_thresholds(ADMIN, run_id, {"p99_limit_seconds": None})
+    assert repo.runs[run_id].policy["thresholds"] == {"cpu_pause": 0.95}
+
+
+def test_other_policy_settings_are_kept(console, repo, run_id):
+    before = dict(repo.runs[run_id].policy)
+    console.set_run_thresholds(ADMIN, run_id, {"cpu_pause": 0.95})
+    assert {k: v for k, v in repo.runs[run_id].policy.items() if k != "thresholds"} == before
+
+
+def test_only_an_admin_changes_thresholds(console, repo, run_id):
+    with pytest.raises(Denied):
+        console.set_run_thresholds(OPERATOR, run_id, {"p99_limit_seconds": 0.075})
+    assert "thresholds" not in repo.runs[run_id].policy
+
+
+def test_thresholds_out_of_bounds_are_refused_and_nothing_is_saved(console, repo, run_id):
+    with pytest.raises(ValueError, match="p99_limit_seconds must be between"):
+        console.set_run_thresholds(ADMIN, run_id, {"p99_limit_seconds": 5})
+    assert "thresholds" not in repo.runs[run_id].policy
+    assert "thresholds" not in [e.kind for e in repo.list_events(run_id)]
+
+
+def test_a_finished_run_takes_no_threshold_changes(console, repo, run_id):
+    repo.runs[run_id] = model.RunInfo(**{**repo.runs[run_id].__dict__, "state": "finished"})
+    with pytest.raises(Conflict):
+        console.set_run_thresholds(ADMIN, run_id, {"cpu_pause": 0.95})

@@ -107,6 +107,20 @@ def _parser() -> argparse.ArgumentParser:
     pause.add_argument("--hold", action="store_true")
     pause.add_argument("--reason", default="")
 
+    th = sub.add_parser(
+        "thresholds", help="list a run's threshold overrides, or change them while it runs"
+    )
+    th.add_argument("run", type=UUID)
+    th.add_argument(
+        "--set",
+        nargs="+",
+        default=[],
+        metavar="NAME=VALUE",
+        help="e.g. p99_limit_ms=75 cpu_pause=0.95 (p99_limit_ms is p99_limit_seconds in ms)",
+    )
+    th.add_argument("--reset", nargs="+", default=[], metavar="NAME")
+    th.add_argument("--reason", default="")
+
     status = sub.add_parser("status", help="list runs, or show one")
     status.add_argument("run", type=UUID, nargs="?")
 
@@ -136,6 +150,26 @@ def _print_status(console: Console, actor: User, run_id: UUID | None, out: TextI
     for e in console.events(actor, run_id)[-10:]:
         detail = e["detail"].get("reason") or e["detail"].get("state") or ""
         print(f"  {e['ts']}  {e['actor']:<12}  {e['kind']}  {detail}", file=out)
+
+
+def _threshold_changes(sets: list[str], resets: list[str]) -> dict[str, float | None]:
+    """NAME=VALUE pairs and names to reset, as the console's changes. p99_limit_ms is
+    the one name given in milliseconds, for people; the console keeps seconds."""
+    changes: dict[str, float | None] = {}
+    for item in sets:
+        name, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError(f"expected NAME=VALUE, got {item!r}")
+        try:
+            number = float(value)
+        except ValueError:
+            raise ValueError(f"{name} must be a number") from None
+        if name == "p99_limit_ms":
+            name, number = "p99_limit_seconds", number / 1000
+        changes[name] = number
+    for name in resets:
+        changes["p99_limit_seconds" if name == "p99_limit_ms" else name] = None
+    return changes
 
 
 def main(
@@ -234,6 +268,19 @@ def _dispatch(
         case "cancel":
             console.set_run_desired(actor, args.run, "cancelled", args.reason)
             print(f"Asked run {args.run} to cancel.", file=out)
+        case "thresholds":
+            changes = _threshold_changes(args.set, args.reset)
+            if changes:
+                console.set_run_thresholds(actor, args.run, changes, args.reason)
+            overrides = console.run(actor, args.run)["threshold_overrides"]
+            print(
+                f"Threshold overrides on run {args.run} (its controller applies them live):",
+                file=out,
+            )
+            for name, value in sorted(overrides.items()):
+                print(f"  {name} = {value:g}", file=out)
+            if not overrides:
+                print("  none: the defaults apply", file=out)
         case "status":
             _print_status(console, actor, args.run, out)
     return 0

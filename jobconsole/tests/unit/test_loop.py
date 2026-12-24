@@ -11,11 +11,12 @@ from datetime import UTC, datetime
 import pytest
 
 from jobconsole import model
+from jobconsole.controller import backups as bk
 from jobconsole.controller import loop as lp
 from jobconsole.controller.admission import AdmissionPolicy, Blackout
 from jobconsole.controller.lanes import Lanes
 from jobconsole.health.metrics import NodeSample, Snapshot, StoreSample
-from jobconsole.health.rules import Baseline, Finding, Verdict
+from jobconsole.health.rules import Baseline, Finding, Thresholds, Verdict
 from jobconsole.processors.base import StepError, StepResult
 from jobconsole.processors.index_rebuild.executor import RestoreIncomplete
 from jobconsole.sizing import GB, Sizing
@@ -50,6 +51,7 @@ class FakeControl:
         self.run_id = uuid.uuid4()
         self.run_state = run_state
         self.run_desired: str | None = None
+        self.run_policy: dict = {}
         self.tasks_by_id: dict[uuid.UUID, model.Task] = {}
         self.order: list[uuid.UUID] = []
         self.started: dict[uuid.UUID, int] = {}
@@ -99,7 +101,9 @@ class FakeControl:
 
     def run(self) -> lp.RunState:
         self._up()
-        return lp.RunState(state=self.run_state, desired_state=self.run_desired)
+        return lp.RunState(
+            state=self.run_state, desired_state=self.run_desired, policy=dict(self.run_policy)
+        )
 
     def set_run_state(self, state: str) -> None:
         self._up()
@@ -209,12 +213,21 @@ class FakeTarget:
         self.cancelled: list[int] = []
         self.fail_pause = False
         self.fail_resume = 0
+        self.backup_reading = bk.Reading()
+        self.backup_error: Exception | None = None
+        self.backup_reads = 0
 
     def snapshot(self) -> Snapshot:
         return self.snap
 
     def schema_changes(self) -> list[tuple]:
         return list(self.changes)
+
+    def backups(self) -> bk.Reading:
+        self.backup_reads += 1
+        if self.backup_error is not None:
+            raise self.backup_error
+        return self.backup_reading
 
     def pause_job(self, job_id: int) -> None:
         if self.fail_pause:
@@ -236,6 +249,12 @@ class FakeHealth:
         self.verdict = Verdict("green", "Healthy")
         self.calls: list[dict] = []
         self.baseline: Baseline | None = None
+        self.thresholds = Thresholds(p99_limit_seconds=0.037)
+        self.set_calls: list[Thresholds] = []
+
+    def set_thresholds(self, thresholds: Thresholds) -> None:
+        self.thresholds = thresholds
+        self.set_calls.append(thresholds)
 
     def restore_baseline(self, baseline: Baseline) -> None:
         self.baseline = self.baseline or baseline
@@ -1026,6 +1045,197 @@ def test_nothing_new_is_admitted_during_a_pause_episode():
     w.health.set("green")
     w.tick(5)
     assert w.control.task(late).state == "pending"
+
+
+# --- backups the console did not start ----------------------------------------------
+
+
+def _backup(job_id, *, full=True, status="running", created=1_000_000.0, seconds=None):
+    return bk.Job(
+        job_id=job_id,
+        status=status,
+        created=created,
+        finished=created + seconds if seconds is not None else None,
+        schedule_id=None if full else "incr",
+    )
+
+
+def _incremental_running(job_id):
+    incr = bk.Schedule(id="incr", label="hourly", active=True, next_run=None, full=False)
+    return bk.Reading(schedules=(incr,), jobs=(_backup(job_id, full=False),))
+
+
+def test_nothing_starts_while_a_backup_runs_and_one_event_says_so_each_way():
+    w = World()
+    w.target.backup_reading = _incremental_running(7)
+    a = w.control.add(_new("a"))
+    w.control.add(_new("b"))
+    w.tick(3)
+    assert w.control.task(a).state == "pending"
+    assert w.control.kinds().count("backup_running") == 1
+    assert "waiting" not in w.control.kinds()  # one run-level event, not one per task
+    [e] = [e for e in w.control.events if e.kind == "backup_running"]
+    assert e.detail == {"job_ids": [7], "full": False}
+    w.target.backup_reading = bk.Reading()
+    w.tick()
+    assert w.control.task(a).state != "pending"
+    assert w.control.kinds().count("backup_ended") == 1
+
+
+def test_health_is_told_a_backup_is_running_so_it_learns_no_baseline_from_it():
+    w = _waiting_world()
+    w.target.backup_reading = _incremental_running(7)
+    w.tick()
+    assert w.health.calls[-1]["in_blackout"] is True
+    w.target.backup_reading = bk.Reading()
+    w.tick()
+    assert w.health.calls[-1]["in_blackout"] is False
+
+
+def test_a_full_backup_pauses_huge_and_large_builds_until_it_ends():
+    w = World(submit=HeldRunner())
+    h = w.control.add(_new("h", size_class="huge"))
+    lg = w.control.add(_new("l", size_class="large"))
+    s = w.control.add(_new("s", size_class="small"))
+    w.executor.jobs = {"h": (11,), "l": (12,), "s": (22,)}
+    w.tick()
+    w.target.backup_reading = bk.Reading(jobs=(_backup(7),))
+    w.tick()
+    assert (w.control.task(h).state, w.control.task(lg).state) == ("paused", "paused")
+    assert w.control.task(s).state == "running"
+    assert sorted(w.target.paused) == [11, 12]
+    paused = [e for e in w.control.events if e.kind == "task_paused"]
+    assert {e.detail["by"] for e in paused} == {"backup"}
+    w.tick(30)  # green all along: still paused while the backup runs
+    assert w.control.task(h).state == "paused"
+    w.target.backup_reading = bk.Reading()
+    w.tick()
+    assert (w.control.task(h).state, w.control.task(lg).state) == ("running", "running")
+    assert sorted(w.target.resumed) == [11, 12]
+
+
+def test_an_incremental_backup_pauses_nothing():
+    w = World(submit=HeldRunner())
+    h = w.control.add(_new("h", size_class="huge"))
+    w.executor.jobs = {"h": (11,)}
+    w.tick()
+    w.target.backup_reading = _incremental_running(7)
+    w.tick()
+    assert w.control.task(h).state == "running"
+
+
+def test_backup_pauses_never_count_towards_the_three_pause_stop():
+    w = World(submit=HeldRunner())
+    h = w.control.add(_new("h", size_class="huge"))
+    w.executor.jobs = {"h": (11,)}
+    w.tick()
+    for n in range(4):
+        w.target.backup_reading = bk.Reading(jobs=(_backup(n),))
+        w.tick()
+        w.target.backup_reading = bk.Reading()
+        w.tick()
+    assert w.control.run_state == "running"
+    assert w.control.task(h).state == "running"
+
+
+def test_a_health_episode_ending_during_a_full_backup_leaves_big_builds_paused():
+    w = World(submit=HeldRunner())
+    h = w.control.add(_new("h", size_class="huge"))
+    w.executor.jobs = {"h": (11,)}
+    w.tick()
+    w.health.set("pause")
+    w.tick()
+    assert w.control.task(h).state == "paused"
+    w.target.backup_reading = bk.Reading(jobs=(_backup(7),))
+    w.health.set("green")
+    w.tick(13)  # the recheck finds health green
+    assert "resumed" in w.control.kinds()
+    assert w.control.task(h).state == "paused"
+    w.target.backup_reading = bk.Reading()
+    w.tick()
+    assert w.control.task(h).state == "running"
+
+
+def test_an_upcoming_full_backup_keeps_out_a_build_that_would_run_into_it():
+    w = World()
+    now = w.clock()
+    schedule = bk.Schedule(id="1", label="nightly", active=True, next_run=now + 1800, full=True)
+    last = bk.Job(
+        job_id=1,
+        status="succeeded",
+        created=now - 86400,
+        finished=now - 86400 + 600,
+        schedule_id="1",
+    )
+    w.target.backup_reading = bk.Reading(schedules=(schedule,), jobs=(last,))
+    long = w.control.add(_new("long", est=3600))
+    short = w.control.add(_new("short", est=600))
+    w.tick()
+    assert w.control.task(long).state == "pending"
+    assert w.control.task(short).state != "pending"
+    [waiting] = [e for e in w.control.events if e.kind == "waiting"]
+    assert "full backup nightly" in waiting.detail["reasons"][0]
+
+
+def test_a_backup_reading_that_fails_is_reported_once_and_work_goes_on():
+    w = World()
+    w.target.backup_error = RuntimeError(f"cannot reach {PLANTED}")
+    a = w.control.add(_new("a"))
+    w.tick(3)
+    assert w.control.task(a).state != "pending"
+    [e] = [e for e in w.control.events if e.kind == "backups_unknown"]
+    assert e.detail == {"error": "RuntimeError"}
+
+
+def test_a_restarted_controller_keeps_big_builds_paused_while_a_full_backup_runs():
+    w = World(submit=HeldRunner())
+    h = w.control.add(_new("h", size_class="huge"))
+    w.executor.jobs = {"h": (11,)}
+    w.tick()
+    w.target.backup_reading = bk.Reading(jobs=(_backup(7),))
+    w.tick()
+    w.controller = w.make(submit=HeldRunner())
+    w.tick(3)
+    assert w.control.task(h).state == "paused"
+    assert w.target.resumed == []
+
+
+# --- thresholds changed while the run goes on ---------------------------------------
+
+
+def test_thresholds_set_on_the_run_apply_at_the_next_tick_without_a_restart():
+    w = _waiting_world()
+    w.tick()
+    assert w.health.set_calls == []  # nothing to change yet
+    w.control.run_policy = {"thresholds": {"p99_limit_seconds": 0.075, "memory_hold": 0.85}}
+    w.tick()
+    t = w.health.thresholds
+    assert (t.p99_limit_seconds, t.memory_hold) == (0.075, 0.85)
+    assert w.controller.admission_policy.memory_hold == 0.85  # admission's hold line too
+    [e] = [e for e in w.control.events if e.kind == "thresholds_applied"]
+    assert e.detail["overrides"] == {"p99_limit_seconds": 0.075, "memory_hold": 0.85}
+    w.tick(3)
+    assert len(w.health.set_calls) == 1  # applied once, not every tick
+
+
+def test_removing_an_override_goes_back_to_what_the_controller_started_with():
+    w = _waiting_world()
+    w.control.run_policy = {"thresholds": {"p99_limit_seconds": 0.075}}
+    w.tick()
+    w.control.run_policy = {"thresholds": {}}
+    w.tick()
+    assert w.health.thresholds.p99_limit_seconds == 0.037
+
+
+def test_overrides_the_controller_cannot_apply_are_reported_once_and_the_old_ones_kept():
+    w = _waiting_world()
+    w.control.run_policy = {"thresholds": {"p99_limit_seconds": 0.075}}
+    w.tick()
+    w.control.run_policy = {"thresholds": {"p99_limit_seconds": 9.0}}
+    w.tick(3)
+    assert w.health.thresholds.p99_limit_seconds == 0.075
+    [e] = [e for e in w.control.events if e.kind == "thresholds_refused"]
+    assert "p99_limit_seconds must be between" in e.detail["error"]
 
 
 # --- stop -----------------------------------------------------------------------------

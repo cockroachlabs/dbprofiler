@@ -326,7 +326,8 @@ SQL_CONTROL_SET_TASK_STEP = "UPDATE tasks SET current_step = %s, crdb_job_ids = 
 SQL_CONTROL_FAIL_TASK = """
 UPDATE tasks SET state = 'failed', last_error = %s, finished_at = now() WHERE id = %s"""
 
-SQL_CONTROL_GET_RUN = "SELECT state, desired_state FROM runs WHERE id = %s"
+SQL_CONTROL_GET_RUN = "SELECT state, desired_state, policy FROM runs WHERE id = %s"
+SQL_CONTROL_SET_RUN_POLICY = "UPDATE runs SET policy = %s WHERE id = %s"
 SQL_CONTROL_SET_RUN_STATE = "UPDATE runs SET state = %s WHERE id = %s"
 SQL_CONTROL_SET_RUN_DESIRED_STATE = "UPDATE runs SET desired_state = %s WHERE id = %s"
 SQL_CONTROL_SET_CLUSTER_HEALTH = "UPDATE clusters SET health_level = %s WHERE id = %s"
@@ -538,6 +539,25 @@ SELECT job_id, job_type, status,
    AND job_type IN ('BACKUP', 'RESTORE', 'IMPORT', 'CHANGEFEED', 'ROW LEVEL TTL',
                     'AUTO CREATE STATS', 'AUTO CREATE PARTIAL STATS', 'CREATE STATS')
  ORDER BY job_id"""
+
+
+# Backup schedules and backup jobs, for the controller to work around (controller.backups).
+# Neither reads a schedule's command or a job's description: both carry the storage
+# location, which can hold a credential. Recent finished jobs give each schedule's usual
+# length. Both need the VIEWSYSTEMTABLE system privilege.
+SQL_TARGET_BACKUP_SCHEDULES = """
+SELECT id::STRING, label, schedule_status = 'ACTIVE',
+       extract(epoch FROM next_run)::FLOAT8, backup_type = 'FULL'
+  FROM [SHOW SCHEDULES FOR BACKUP]
+ ORDER BY id"""
+
+SQL_TARGET_BACKUP_JOBS = """
+SELECT id, status, extract(epoch FROM created)::FLOAT8, extract(epoch FROM finished)::FLOAT8,
+       CASE WHEN created_by_type = 'crdb_schedule' THEN created_by_id::STRING END
+  FROM system.jobs
+ WHERE job_type = 'BACKUP'
+   AND (status = 'running' OR created > now() - INTERVAL '7 days')
+ ORDER BY id"""
 
 
 # --- Target cluster: index-rebuild planner --------------------------------------------

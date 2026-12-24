@@ -25,6 +25,7 @@ ACTIONS = {
     "cancel": "admin",
     "create_run": "admin",
     "approve_plan": "admin",
+    "change_thresholds": "admin",
     "manage_clusters": "admin",
     "manage_users": "admin",
 }

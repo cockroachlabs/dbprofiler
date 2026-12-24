@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import statistics
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from jobconsole.health.metrics import STALE_AFTER_SECONDS, NodeSample, Snapshot
 
@@ -68,6 +68,40 @@ class Thresholds:
     # Nodes the cluster should have, from preflight. None: trust what nodes report.
     expected_nodes: int | None = None
     baseline_window_seconds: float = 600.0
+
+
+# What an operator may change while a run goes on, and the range each must stay in: a
+# typo cannot turn a guard off. Every other threshold is fixed for the run.
+TUNABLE: dict[str, tuple[float, float]] = {
+    "p99_limit_seconds": (0.005, 0.500),
+    "cpu_hold": (0.50, 0.95),
+    "cpu_pause": (0.60, 0.98),
+    "memory_hold": (0.50, 0.90),
+    "memory_pause": (0.60, 0.95),
+    "io_hold": (0.10, 1.00),
+    "io_pause": (0.20, 2.00),
+}
+
+
+def with_overrides(base: Thresholds, overrides: Mapping[str, Any]) -> Thresholds:
+    """base with an operator's overrides. Raises ValueError naming the first one refused:
+    one that cannot be changed, is not a number, is out of range, or puts a hold line at
+    or over its pause line."""
+    changes: dict[str, float] = {}
+    for key, value in overrides.items():
+        if key not in TUNABLE:
+            raise ValueError(f"{key} cannot be changed; these can: {', '.join(TUNABLE)}")
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError(f"{key} must be a number")
+        low, high = TUNABLE[key]
+        if not low <= value <= high:
+            raise ValueError(f"{key} must be between {low:g} and {high:g}")
+        changes[key] = float(value)
+    t = replace(base, **changes)
+    for metric in ("cpu", "memory", "io"):
+        if getattr(t, f"{metric}_hold") >= getattr(t, f"{metric}_pause"):
+            raise ValueError(f"{metric}_hold must be under {metric}_pause")
+    return t
 
 
 @dataclass(frozen=True)
@@ -416,6 +450,11 @@ class HealthRules:
         """Start from a baseline learned earlier in the run; a learned one is kept."""
         if self._window.baseline is None:
             self._window.baseline = baseline
+
+    def set_policy(self, policy: Thresholds) -> None:
+        """New thresholds from the next reading on. The baseline is kept."""
+        self.policy = policy
+        self._window.policy = policy
 
     def observe_quiet(
         self,

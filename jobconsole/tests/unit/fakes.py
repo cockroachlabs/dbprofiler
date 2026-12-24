@@ -107,6 +107,9 @@ class FakeRepo:
         self.runs[run_id] = _replace(r, state="running", desired_state="running")
         return True
 
+    def set_run_policy(self, run_id: uuid.UUID, policy: dict[str, Any]) -> None:
+        self.runs[run_id] = _replace(self.runs[run_id], policy=dict(policy))
+
     def set_run_desired_state(self, run_id: uuid.UUID, state: str) -> None:
         model.check_run_desired_state(state)
         self.runs[run_id] = _replace(self.runs[run_id], desired_state=state)

@@ -34,7 +34,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
@@ -44,10 +44,11 @@ import psycopg
 from jobconsole import model, sql
 from jobconsole.control import store
 from jobconsole.controller import admission
+from jobconsole.controller import backups as bk
 from jobconsole.controller.lanes import LANE_ORDER, Lanes
 from jobconsole.health import metrics
 from jobconsole.health.metrics import Snapshot
-from jobconsole.health.rules import Baseline, HealthRules, Verdict
+from jobconsole.health.rules import Baseline, HealthRules, Thresholds, Verdict, with_overrides
 from jobconsole.processors.base import (
     HEALTH_WINDOW_SECONDS,
     Executor,
@@ -70,6 +71,8 @@ class ControlUnavailable(RuntimeError):
 class RunState:
     state: str
     desired_state: str | None
+    # The run's policy; "thresholds" holds an operator's overrides, applied live.
+    policy: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,8 @@ class LoopPolicy:
     # Health samples for the UI charts are saved at most this often: the design's
     # 30 s metrics cadence, and few enough rows that a 6 h chart stays small.
     sample_interval_seconds: float = 30.0
+    # Builds paused while a full backup runs; smaller ones finish, as in a health pause.
+    backup_pause_classes: tuple[str, ...] = ("huge", "large")
 
 
 # --- the interfaces -------------------------------------------------------------------
@@ -121,6 +126,7 @@ class Target(Protocol):
 
     def snapshot(self) -> Snapshot: ...
     def schema_changes(self) -> list[tuple[Any, ...]]: ...
+    def backups(self) -> bk.Reading: ...
     def pause_job(self, job_id: int) -> None: ...
     def resume_job(self, job_id: int) -> None: ...
     def cancel_job(self, job_id: int) -> None: ...
@@ -129,6 +135,9 @@ class Target(Protocol):
 class Health(Protocol):
     @property
     def baseline(self) -> Baseline | None: ...
+    @property
+    def thresholds(self) -> Thresholds: ...
+    def set_thresholds(self, thresholds: Thresholds) -> None: ...
     def restore_baseline(self, baseline: Baseline) -> None: ...
     def evaluate(
         self, now: float, snap: Snapshot, *, console_active: bool, in_blackout: bool
@@ -171,6 +180,7 @@ class Controller:
         lanes: Lanes | None = None,
         admission_policy: admission.AdmissionPolicy | None = None,
         blackouts: Sequence[admission.Blackout] = (),
+        backup_policy: bk.BackupPolicy | None = None,
         policy: LoopPolicy | None = None,
         now: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
@@ -184,6 +194,7 @@ class Controller:
         self.lanes = lanes or Lanes()
         self.admission_policy = admission_policy or admission.AdmissionPolicy()
         self.blackouts = list(blackouts)
+        self.backup_policy = backup_policy or bk.BackupPolicy()
         self.policy = policy or LoopPolicy()
         self._now = now
         self._sleep = sleep
@@ -218,6 +229,14 @@ class Controller:
         self._job_failures: set[tuple[int, str]] = set()
         # Tasks holding jobs, as last known, for pausing them when control is lost.
         self._holding: dict[UUID, model.Task] = {}
+        # Backups the console did not start, read each tick; empty if they cannot be.
+        self._backups = bk.Reading()
+        self._backup_blackouts: list[admission.Blackout] = []
+        self._backup_jobs: tuple[int, ...] = ()
+        self._backups_failed = False
+        # Thresholds the controller started with, and the run's overrides now applied.
+        self._base_thresholds: Thresholds | None = None
+        self._overrides: dict[str, Any] | None = None
 
     # --- running -----------------------------------------------------------------------
 
@@ -257,10 +276,13 @@ class Controller:
             return "waiting_for_approval"
         if run.state != "running":
             return run.state
+        self._apply_thresholds(run.policy.get("thresholds") or {})
         tasks = c.tasks()
         if self._pause_counts is None:
             self._seed(c.list_events(), tasks)
         self._remember(tasks)
+        self._read_backups()
+        backing_up = self._backups.running()
         verdict = self.health.evaluate(
             now,
             snap,
@@ -268,7 +290,8 @@ class Controller:
             # health window runs nothing, and counting it would keep a controller that
             # restarts mid-run from ever learning the baseline it needs to go green.
             console_active=bool(self._inflight),
-            in_blackout=any(b.start <= now < b.end for b in self.blackouts),
+            in_blackout=bool(backing_up)
+            or any(b.start <= now < b.end for b in self._all_blackouts()),
         )
         self._save_sample(now, snap, verdict.level)
         if not self._baseline_logged and self.health.baseline is not None:
@@ -279,6 +302,7 @@ class Controller:
             self._level = verdict.level
             c.set_health(verdict.level)
             c.append_event(None, "health", {"level": verdict.level, "reason": verdict.reason})
+        self._log_backups(backing_up)
 
         self._collect({t.id: t for t in tasks})
         tasks = c.tasks()
@@ -299,8 +323,17 @@ class Controller:
         tasks = c.tasks()
         if self._episode is None and verdict.level in ("green", "hold"):
             for t in tasks:
-                if t.state == "paused" and t.desired_state != "paused":
+                if (
+                    t.state == "paused"
+                    and t.desired_state != "paused"
+                    and not self._held_for_backup(t)
+                ):
                     self._resume_task(t, by="controller")
+            tasks = c.tasks()
+        if self._backups.full_running():
+            for t in tasks:
+                if self._in_lane(t) and self._held_for_backup(t):
+                    self._pause_task(t, by="backup", reason="a full backup is running")
             tasks = c.tasks()
 
         if self._act_on_health(verdict, tasks, now) == "stopped":
@@ -320,6 +353,7 @@ class Controller:
             verdict.level == "green"
             and self._episode is None
             and run.desired_state not in ("held", "paused")
+            and not backing_up
         )
         queued = self._admit(tasks, snap, now) if may_admit else self._queued(c.ready_tasks())
         grown = self.lanes.observe(now, verdict.level if may_admit else "hold", queued)
@@ -332,6 +366,68 @@ class Controller:
         self._record_jobs(tasks)
         self._advance(tasks, verdict, now)
         return "running"
+
+    # --- thresholds an operator changes while the run goes on --------------------------
+
+    def _apply_thresholds(self, overrides: Mapping[str, Any]) -> None:
+        """Apply the run's threshold overrides when they change: on top of what the
+        controller started with, from this reading on. The service checks them before
+        saving; ones that still cannot apply are reported and the last good ones kept."""
+        overrides = dict(overrides)
+        if overrides == self._overrides:
+            return
+        if self._base_thresholds is None:
+            self._base_thresholds = self.health.thresholds
+        if not overrides and self._overrides is None:
+            self._overrides = {}
+            return
+        try:
+            t = with_overrides(self._base_thresholds, overrides)
+        except ValueError as e:  # its words are the console's own
+            self._overrides = overrides
+            self._event(None, "thresholds_refused", {"error": str(e), "overrides": overrides})
+            return
+        self.health.set_thresholds(t)
+        self.admission_policy = replace(self.admission_policy, memory_hold=t.memory_hold)
+        self._overrides = overrides
+        self._event(None, "thresholds_applied", {"overrides": overrides})
+
+    # --- backups the console did not start ---------------------------------------------
+
+    def _read_backups(self) -> None:
+        """Read backup schedules and jobs. If they cannot be read, the run goes on without
+        them, as it would with no backups, and says so once until a read succeeds."""
+        try:
+            self._backups = self.target.backups()
+        except Exception as e:  # noqa: BLE001 - reported; work is still guarded by health
+            self._backups = bk.Reading()
+            if not self._backups_failed:
+                self._backups_failed = True
+                self._event(None, "backups_unknown", {"error": _error_kind(e)})
+        else:
+            self._backups_failed = False
+        self._backup_blackouts = bk.blackouts(self._backups, self.backup_policy)
+
+    def _all_blackouts(self) -> list[admission.Blackout]:
+        return self.blackouts + self._backup_blackouts
+
+    def _held_for_backup(self, task: model.Task) -> bool:
+        """Whether a task must stay paused: a full backup runs and it is a big build."""
+        return task.size_class in self.policy.backup_pause_classes and bool(
+            self._backups.full_running()
+        )
+
+    def _log_backups(self, running: Sequence[bk.Job]) -> None:
+        """One run-level event when backups start or end, not one per waiting task."""
+        ids = tuple(j.job_id for j in running)
+        if ids == self._backup_jobs:
+            return
+        if ids:
+            full = any(self._backups.is_full(j) for j in running)
+            self._event(None, "backup_running", {"job_ids": list(ids), "full": full})
+        else:
+            self._event(None, "backup_ended", {"job_ids": list(self._backup_jobs)})
+        self._backup_jobs = ids
 
     # --- bookkeeping -------------------------------------------------------------------
 
@@ -577,6 +673,7 @@ class Controller:
                     t.id in episode.paused
                     and t.state == "paused"
                     and t.desired_state != "paused"
+                    and not self._held_for_backup(t)
                     and self._resume_task(t, by="health")
                 ):
                     resumed.append(t)
@@ -761,7 +858,7 @@ class Controller:
                     foreign_keys=foreign,
                 ),
                 policy=policy,
-                blackouts=self.blackouts,
+                blackouts=self._all_blackouts(),
             )
             if not decision.admitted:
                 queued[t.size_class] = queued.get(t.size_class, 0) + sizing.est_seconds
@@ -869,8 +966,8 @@ class StoreControl:
         )
 
     def run(self) -> RunState:
-        state, desired = self._do(lambda conn: store.get_run(conn, self.run_id))
-        return RunState(state, desired)
+        state, desired, policy = self._do(lambda conn: store.get_run(conn, self.run_id))
+        return RunState(state, desired, policy or {})
 
     def set_run_state(self, state: str) -> None:
         self._do(lambda conn: store.set_run_state(conn, self.run_id, state))
@@ -951,6 +1048,11 @@ class SqlTarget:
     def schema_changes(self) -> list[tuple[Any, ...]]:
         return self._run(sql.SQL_TARGET_SCHEMA_CHANGES)
 
+    def backups(self) -> bk.Reading:
+        return bk.from_rows(
+            self._run(sql.SQL_TARGET_BACKUP_SCHEDULES), self._run(sql.SQL_TARGET_BACKUP_JOBS)
+        )
+
     def pause_job(self, job_id: int) -> None:
         self._run(sql.SQL_PAUSE_OWN_JOB, (job_id,))
 
@@ -986,3 +1088,10 @@ class RulesHealth:
 
     def restore_baseline(self, baseline: Baseline) -> None:
         self.rules.restore_baseline(baseline)
+
+    @property
+    def thresholds(self) -> Thresholds:
+        return self.rules.policy
+
+    def set_thresholds(self, thresholds: Thresholds) -> None:
+        self.rules.set_policy(thresholds)

@@ -258,6 +258,15 @@ def test_runs_are_listed_and_approved_only_once(conn):
     assert (info.state, info.desired_state) == ("running", "running")
 
 
+def test_a_run_policy_change_is_what_the_controller_reads_next(conn):
+    _, run = _run(conn, "policy")
+    store.set_run_policy(conn, run, {"database": "app", "thresholds": {"cpu_pause": 0.95}})
+    state, desired, policy = store.get_run(conn, run)
+    assert (state, desired) == ("planned", None)
+    assert policy == {"database": "app", "thresholds": {"cpu_pause": 0.95}}
+    assert store.get_run_info(conn, run).policy == policy
+
+
 def test_a_task_behind_a_closed_gate_is_not_ready_until_it_opens(conn):
     _, run = _run(conn, "gate")
     a, b = store.add_tasks(conn, run, [_task("a", ("t:1",)), _task("b", ("t:2",))])

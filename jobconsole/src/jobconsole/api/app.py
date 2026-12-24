@@ -67,6 +67,13 @@ class RunDesiredState(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
+class RunThresholds(BaseModel):
+    # Threshold name -> new value; null takes an override away. Bounds are checked by
+    # the console (health.rules.TUNABLE), which answers 400 naming what it refused.
+    changes: dict[str, float | None]
+    reason: str = Field(default="", max_length=500)
+
+
 class TaskDesiredState(BaseModel):
     state: TaskDesired
     reason: str = Field(default="", max_length=500)
@@ -203,6 +210,11 @@ def create_app(console: Console, ui_dir: Path | None = None) -> FastAPI:
     @app.post("/api/runs/{run_id}/desired-state")
     def run_desired(actor: Actor, run_id: UUID, body: RunDesiredState) -> dict[str, Any]:
         console.set_run_desired(actor, run_id, body.state, body.reason)
+        return console.run(actor, run_id)
+
+    @app.post("/api/runs/{run_id}/thresholds")
+    def run_thresholds(actor: Actor, run_id: UUID, body: RunThresholds) -> dict[str, Any]:
+        console.set_run_thresholds(actor, run_id, body.changes, body.reason)
         return console.run(actor, run_id)
 
     @app.get("/api/runs/{run_id}/tasks")

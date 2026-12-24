@@ -152,6 +152,34 @@ def test_plan_approve_pause_resume_cancel_and_status(rig, planted_secret):
     assert {e.actor for e in rig.repo.events} == {"cli:dba"}
 
 
+def test_thresholds_are_changed_and_shown_from_the_command_line(rig, planted_secret):
+    rig("cluster", "add", "prod", "--secret", planted_secret)
+    rig("preflight", "prod")
+    rig("plan", "prod", "--database", "app", "--name", "nightly")
+    [run_id] = rig.repo.runs
+    code, out, _ = rig(
+        "thresholds",
+        str(run_id),
+        "--set",
+        "p99_limit_ms=75",
+        "cpu_pause=0.95",
+        "--reason",
+        "no worse than the full backup",
+    )
+    assert code == 0
+    assert rig.repo.runs[run_id].policy["thresholds"] == {
+        "p99_limit_seconds": 0.075,
+        "cpu_pause": 0.95,
+    }
+    assert "p99_limit_seconds = 0.075" in out
+    assert rig("thresholds", str(run_id), "--reset", "cpu_pause")[0] == 0
+    assert rig.repo.runs[run_id].policy["thresholds"] == {"p99_limit_seconds": 0.075}
+    code, out, _ = rig("thresholds", str(run_id))
+    assert code == 0 and "p99_limit_seconds = 0.075" in out
+    code, _, err = rig("thresholds", str(run_id), "--set", "p99_limit_ms=900")
+    assert code == 1 and "must be between" in err
+
+
 def test_errors_are_one_line_without_a_traceback(rig):
     code, out, err = rig("approve", "00000000-0000-0000-0000-000000000000")
     assert code == 1

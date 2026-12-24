@@ -184,6 +184,14 @@ def test_the_whole_flow_as_admin_operator_and_viewer(setup):
         == 422
     )
 
+    body = {"changes": {"p99_limit_seconds": 0.075}, "reason": "backup peak"}
+    assert call("POST", f"/api/runs/{run}/thresholds", token=otto, json=body).status_code == 403
+    r = call("POST", f"/api/runs/{run}/thresholds", token=ada, json=body)
+    assert r.status_code == 200
+    assert r.json()["threshold_overrides"] == {"p99_limit_seconds": 0.075}
+    bad = {"changes": {"p99_limit_seconds": 9}}
+    assert call("POST", f"/api/runs/{run}/thresholds", token=ada, json=bad).status_code == 400
+
     [task] = call("GET", f"/api/runs/{run}/tasks", token=vera).json()
     assert task["state"] == "pending" and task["size_class"] == "small"
     r = call("POST", f"/api/tasks/{task['id']}/desired-state", token=otto, json={"state": "paused"})
@@ -194,6 +202,7 @@ def test_the_whole_flow_as_admin_operator_and_viewer(setup):
         ("ada", "plan_created"),
         ("ada", "plan_approved"),
         ("otto", "desired_state"),
+        ("ada", "thresholds"),
         ("otto", "desired_state"),
     ]
 

@@ -160,7 +160,7 @@ across nodes and one big file loads on one node.
   `count(*)` on a 2M-row local table). Table statistics give row counts when present but can
   be stale. The planner never runs `count(*)`.
 - Hinted indexes from statement statistics.
-- Backup schedules from `SHOW SCHEDULES`, as blackout windows.
+- Backup schedules are read by the controller, not the planner (see Backups).
 - One task per table, resource key `table:<id>`, largest table first within each lane. The task
   rebuilds the table's secondary indexes one after another, largest first, and runs in the
   lane of its largest index. Its sizing is the sum of the rebuilds' work and time; its extra
@@ -286,6 +286,35 @@ resume and cancel act on the whole table task; cancel also restores what it chan
 - The task's estimated time ends before the next blackout (full backups, business hours).
 - No running task shares its resource keys. A schema change the console did not start also
   locks its table.
+
+### Backups
+
+The controller reads backup schedules and backup jobs every tick. It never touches them.
+
+- An active full backup schedule is a blackout from its next run, for as long as the
+  slowest of its last 5 finished runs took, x 1.5 (30 minutes if it never ran).
+- While any backup runs, nothing new is admitted, and health learns no baseline.
+- While a full backup runs, huge and large builds are paused, and they resume when its
+  job ends. Small and medium builds finish. These pauses do not count towards the
+  three-pause stop.
+- A scheduled backup is full or incremental by its schedule. One started by hand counts
+  as full: CockroachDB records both kinds as `BACKUP INTO '<folder>' IN '<location>'`.
+- A schedule's command and a job's description are never read: they carry the storage
+  location, which can hold a credential.
+- If backups cannot be read, the run goes on as before, guarded by health alone, and
+  says so once.
+
+### Changing thresholds while a run goes on
+
+An admin may change a run's P99 limit and its CPU, memory and disk I/O hold and pause lines
+from the CLI (`jobconsole thresholds <run> --set p99_limit_ms=75`) or the API
+(`POST /api/runs/{id}/thresholds`); the UI's charts draw the lines in force. Each must stay in its bounds (`health.rules.TUNABLE`; the
+P99 limit 5 to 500 ms), a hold line stays under its pause line, and anything else is
+refused with the reason before it is saved. The overrides are kept in the run's policy,
+logged with who changed them and why, and audited. The controller reads the run every tick
+and applies a change at the next one, on top of the thresholds it started with, without a
+restart; admission's memory line follows the health rules'. Taking an override away goes
+back to the starting value.
 
 ### Other jobs
 

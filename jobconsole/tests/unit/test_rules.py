@@ -588,3 +588,36 @@ def test_a_restored_baseline_is_used_at_once_and_never_replaces_one_learned():
     assert monitor.baseline == BASELINE
     monitor.restore_baseline(rules.Baseline(0.5, 1.0, 0.0))
     assert monitor.baseline == BASELINE
+
+
+# --- thresholds an operator changes while a run goes on -------------------------------
+
+
+def test_overrides_replace_only_the_thresholds_named():
+    t = rules.with_overrides(rules.Thresholds(), {"p99_limit_seconds": 0.075, "cpu_pause": 0.95})
+    assert (t.p99_limit_seconds, t.cpu_pause) == (0.075, 0.95)
+    assert t.memory_hold == rules.Thresholds().memory_hold
+
+
+@pytest.mark.parametrize(
+    "overrides, says",
+    [
+        ({"disk_free_floor": 0.05}, "disk_free_floor cannot be changed"),
+        ({"p99_limit_seconds": 2.0}, "p99_limit_seconds must be between"),
+        ({"memory_hold": 0.93}, "memory_hold must be between"),
+        ({"cpu_hold": 0.92, "cpu_pause": 0.90}, "cpu_hold must be under cpu_pause"),
+        ({"io_pause": "high"}, "io_pause must be a number"),
+    ],
+)
+def test_overrides_outside_their_bounds_are_refused_by_name(overrides, says):
+    with pytest.raises(ValueError, match=says):
+        rules.with_overrides(rules.Thresholds(), overrides)
+
+
+def test_new_thresholds_apply_to_the_next_reading():
+    policy = replace(POLICY, p99_limit_seconds=0.037)
+    r = rules.HealthRules(policy, baseline=BASELINE)
+    snap = with_node2(p99_seconds=0.060)
+    assert r.evaluate(snap, HEALTHY_RATES).level != "green"
+    r.set_policy(rules.with_overrides(r.policy, {"p99_limit_seconds": 0.075}))
+    assert r.evaluate(snap, HEALTHY_RATES).level == "green"

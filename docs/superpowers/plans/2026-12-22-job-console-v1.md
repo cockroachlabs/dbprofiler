@@ -321,6 +321,20 @@ and found these.
       judged by nothing but the absolute limits, and with builds in flight no quiet window
       could form a new one. The learned baseline is now logged on the run, and a restarted
       controller starts from it.
+- [x] Backups were invisible to the controller. The spec made backup schedules blackouts,
+      but nothing fed them in, so a 70 s full backup took P99 to 75 ms and the controller
+      paused 40 s in, when the backup was 80% done. The controller now reads backup
+      schedules and jobs each tick (`controller/backups.py`). An active full schedule is a
+      blackout from its next run, for its slowest of the last 5 runs x 1.5 (30 min if
+      never run). Nothing is admitted while any backup runs. Huge and large builds pause
+      while a full backup runs and resume when its job ends; these pauses do not count
+      towards the three-pause stop. A backup started by hand counts as full: its job reads
+      the same as an incremental.
+- [x] Thresholds could not be changed: the spec gives admins that, but the controller
+      always ran with the defaults, and the test harness changed the P99 limit only by
+      restarting the controller. An admin now changes a run's thresholds from the CLI or
+      API within bounds (`health.rules.TUNABLE`); each change is logged and audited, and
+      the controller applies it at its next tick. Still to do: an editor in the UI.
 
 ## Open items
 
