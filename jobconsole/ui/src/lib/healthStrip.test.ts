@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { healthStrip } from "./healthStrip";
+import { healthStrip, otherJobsLine } from "./healthStrip";
+import { clock } from "./format";
 import { event, run } from "./testdata";
 
 describe("healthStrip", () => {
@@ -51,5 +52,31 @@ describe("healthStrip", () => {
 
   it("a finished run says so", () => {
     expect(healthStrip(run({ state: "finished" }), []).text).toBe("Finished");
+  });
+});
+
+describe("otherJobsLine", () => {
+  const ok = { line: "Other jobs: backup running", groups: [], checked_at: "2026-12-22T12:00:00Z" };
+
+  it("shows a good reading as it is", () => {
+    expect(otherJobsLine({ ...ok, problem: null, last_seen: null }, null)).toBe("Other jobs: backup running");
+  });
+
+  it("keeps the last good reading with its time when a read fails", () => {
+    const failed = {
+      line: "Other jobs: can't reach prod right now; trying again in 15 s",
+      groups: [],
+      checked_at: "2026-12-22T12:01:00Z",
+      problem: "unreachable" as const,
+      last_seen: { line: "Other jobs: row-level TTL running", checked_at: "2026-12-22T12:00:00Z" },
+    };
+    expect(otherJobsLine(failed, null)).toBe(
+      `Other jobs: can't reach prod right now; trying again in 15 s. Last seen at ${clock("2026-12-22T12:00:00Z")}: row-level TTL running`,
+    );
+  });
+
+  it("says only that the line is not available when the console request fails", () => {
+    expect(otherJobsLine(null, "502")).toBe("Other jobs: not available right now");
+    expect(otherJobsLine(null, null)).toBeNull();
   });
 });

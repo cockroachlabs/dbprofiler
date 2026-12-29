@@ -161,6 +161,19 @@ def _merge(a: Iterable[int], b: Iterable[int]) -> tuple[int, ...]:
     return tuple(dict.fromkeys([*a, *b]))
 
 
+def _health_event_key(verdict: Verdict) -> tuple[str, ...]:
+    """When the health line the UI shows must be logged again: the level changed, or what
+    the run is held for did (the worst finding's metric). Numbers within one reason move
+    every reading and are not logged, except the baseline countdown, which moves once a
+    minute and is what an operator waits on before the run starts."""
+    if not verdict.findings:
+        return (verdict.level,)
+    worst = verdict.findings[0]
+    if worst.metric == "baseline":
+        return (verdict.level, worst.metric, worst.reason)
+    return (verdict.level, worst.metric)
+
+
 def _error_kind(e: BaseException) -> str:
     """Only the class name: a driver's message can carry a host, a user or worse."""
     return type(e).__name__
@@ -222,6 +235,7 @@ class Controller:
         self._baseline_logged = False
         self._episode: _Episode | None = None
         self._level: str | None = None
+        self._health_key: tuple[str, ...] | None = None
         # The reading behind the last saved health sample, and when it was saved.
         self._sample_base: Snapshot | None = None
         self._sampled_at: float | None = None
@@ -301,6 +315,9 @@ class Controller:
         if verdict.level != self._level:
             self._level = verdict.level
             c.set_health(verdict.level)
+        key = _health_event_key(verdict)
+        if key != self._health_key:
+            self._health_key = key
             c.append_event(None, "health", {"level": verdict.level, "reason": verdict.reason})
         self._log_backups(backing_up)
 

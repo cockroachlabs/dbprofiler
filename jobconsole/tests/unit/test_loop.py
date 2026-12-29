@@ -475,6 +475,39 @@ def test_a_ready_task_is_admitted_and_runs_its_steps_to_success():
     assert w.tick() == "finished"
 
 
+def test_the_health_line_is_logged_again_when_the_hold_reason_changes():
+    w = World()
+    w.control.add(_new("a"))
+    w.health.set("hold", "P99 unknown on node 1 (+1 more)", metric="p99")
+    w.tick()
+    w.health.set("hold", "P99 unknown on node 1 (+1 more)", metric="p99")
+    w.tick()
+    w.health.set(
+        "hold",
+        "Collecting 10 minutes of metrics for a baseline (about 9 min left)",
+        metric="baseline",
+    )
+    w.tick()
+    w.health.set(
+        "hold",
+        "Collecting 10 minutes of metrics for a baseline (about 8 min left)",
+        metric="baseline",
+    )
+    w.tick()
+    w.health.set("hold", "CPU 85% on node 1 over the 80% hold limit", metric="cpu")
+    w.tick()
+    w.health.set("hold", "CPU 86% on node 1 over the 80% hold limit", metric="cpu")
+    w.tick()
+    reasons = [e.detail["reason"] for e in w.control.events if e.kind == "health"]
+    assert reasons == [
+        "P99 unknown on node 1 (+1 more)",
+        "Collecting 10 minutes of metrics for a baseline (about 9 min left)",
+        "Collecting 10 minutes of metrics for a baseline (about 8 min left)",
+        "CPU 85% on node 1 over the 80% hold limit",
+    ]
+    assert w.control.health == ["hold"]  # the level itself is written once
+
+
 def test_each_step_is_recorded_before_it_runs():
     w = World(submit=HeldRunner())
     tid = w.control.add(_new("a"))

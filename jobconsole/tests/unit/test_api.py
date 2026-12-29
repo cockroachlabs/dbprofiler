@@ -216,7 +216,8 @@ def test_the_whole_flow_as_admin_operator_and_viewer(setup):
     assert call("GET", f"/api/clusters/{cluster}/health", token=vera).json() == []
     assert call("GET", f"/api/runs/{run}/edges", token=vera).json() == []
     r = call("GET", f"/api/runs/{run}/other-jobs", token=vera)
-    assert r.json()["line"] == "Other jobs: backup running"
+    # The run is running here, so the controller is waiting out the backup.
+    assert r.json()["line"] == "Other jobs: backup running (new builds wait until it ends)"
     run_body = call("GET", f"/api/runs/{run}", token=vera).json()
     assert run_body["lanes"]["current"]["small"] == 4
     assert run_body["thresholds"]["cpu"] == {"hold": 0.8, "pause": 0.9}
@@ -254,8 +255,13 @@ def test_a_planted_credential_never_appears_in_a_response_or_a_log(setup, caplog
         json={"cluster_id": cluster, "name": "r2", "database": "app"},
     )
     assert r.status_code == 502
+    # The other-jobs line answers a failed read with what went wrong, not an error.
     r = call("GET", f"/api/runs/{run}/other-jobs", token=ada)
-    assert r.status_code == 502
+    assert r.status_code == 200
+    assert r.json()["problem"] == "unreachable"
+    from fakes import PLANTED as planted
+
+    assert "OperationalError" not in r.text and planted not in r.text
     # Registering the connection string itself as the ref is refused without echoing it.
     from fakes import PLANTED
 

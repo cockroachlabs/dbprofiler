@@ -581,6 +581,40 @@ def test_health_rules_hold_until_the_baseline_window_completes():
     assert monitor.evaluate(snap, rates).level == "green"
 
 
+def test_the_baseline_hold_counts_down_the_window():
+    policy = replace(WINDOW, baseline_window_seconds=600)
+    monitor = rules.HealthRules(policy)
+    reasons = []
+    snap, rates = quiet(0)
+    reasons.append(monitor.evaluate(snap, rates).reason)  # no quiet reading yet
+    for ts in (10, 310, 595):
+        snap, rates = quiet(ts)
+        monitor.observe_quiet(ts, snap, rates, in_blackout=False, console_active=False)
+        reasons.append(monitor.evaluate(snap, rates).reason)
+    assert reasons == [
+        "Collecting 10 minutes of metrics for a baseline (waiting for normal load)",
+        "Collecting 10 minutes of metrics for a baseline (about 10 min left)",
+        "Collecting 10 minutes of metrics for a baseline (about 5 min left)",
+        "Collecting 10 minutes of metrics for a baseline (about 1 min left)",
+    ]
+
+
+def test_the_baseline_hold_says_when_the_window_restarted():
+    policy = replace(WINDOW, baseline_window_seconds=600)
+    monitor = rules.HealthRules(policy)
+    for ts in (0, 10, 20):
+        snap, rates = quiet(ts)
+        monitor.observe_quiet(ts, snap, rates, in_blackout=False, console_active=False)
+    snap, rates = quiet(30)
+    monitor.observe_quiet(30, snap, rates, in_blackout=True, console_active=False)
+    assert monitor.evaluate(snap, rates).reason.endswith("(waiting for normal load)")
+
+
+def test_assess_alone_names_the_window_without_a_countdown():
+    verdict = rules.assess(*quiet(0), None, replace(WINDOW, baseline_window_seconds=600))
+    assert verdict.reason == "Collecting 10 minutes of metrics for a baseline"
+
+
 def test_a_restored_baseline_is_used_at_once_and_never_replaces_one_learned():
     monitor = rules.HealthRules(POLICY)
     assert monitor.baseline is None

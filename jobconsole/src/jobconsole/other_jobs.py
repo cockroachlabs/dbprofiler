@@ -19,6 +19,12 @@ MAX_TABLES = 3
 
 SCHEMA_CHANGE = "schema change"
 
+# Added to "backup running" while the run is running: the controller admits nothing new
+# until every backup ends (see controller.backups).
+BACKUP_WAIT = " (new builds wait until it ends)"
+
+PRIVILEGE_ERRORS = frozenset({"InsufficientPrivilege"})
+
 # Job types with no table to name, in the order they are listed, and their words.
 _COUNTED = (
     ("BACKUP", "backup", "backups"),
@@ -117,15 +123,19 @@ def summarize(
     *,
     own_job_ids: Collection[int],
     own_table_ids: Collection[int],
+    run_active: bool = False,
 ) -> dict[str, Any]:
     """The line and its groups: {"line": str, "groups": [{"kind", "text", "count",
-    "tables"}]}."""
+    "tables"}]}. run_active: the run is running, so the controller is waiting out any
+    backup (controller.backups admits nothing new while one runs), and the line says so."""
     theirs = [j for j in jobs if j.job_id not in own_job_ids]
     groups: list[dict[str, Any]] = []
     for job_type, one, many in _COUNTED:
         n = sum(j.job_type == job_type for j in theirs)
         if n:
             text = f"{one} running" if n == 1 else f"{n} {many} running"
+            if job_type == "BACKUP" and run_active:
+                text += BACKUP_WAIT
             groups.append({"kind": one, "text": text, "count": n, "tables": []})
 
     stats = [j for j in theirs if _is_stats(j.job_type) and not _is_system(j.stats_description)]
@@ -154,3 +164,27 @@ def summarize(
 
     body = " · ".join(g["text"] for g in groups) if groups else "none"
     return {"line": f"Other jobs: {body}", "groups": groups}
+
+
+def problem_kind(stage: str, error: str) -> str:
+    """Why a read failed, for the UI: "unreachable", "privilege" or "query"."""
+    if error in PRIVILEGE_ERRORS:
+        return "privilege"
+    return "unreachable" if stage == "connect" else "query"
+
+
+def problem_line(cluster: str, stage: str, error: str, retry_seconds: float) -> str:
+    """The line shown when the jobs could not be read: what went wrong and what happens
+    next. Names the driver's error class only, never its message."""
+    kind = problem_kind(stage, error)
+    if kind == "privilege":
+        return (
+            "Other jobs: hidden. Job Console's database user needs the VIEWJOB privilege "
+            "to see them (GRANT SYSTEM VIEWJOB TO <user>)"
+        )
+    if kind == "unreachable":
+        return f"Other jobs: can't reach {cluster} right now; trying again in {retry_seconds:g} s"
+    return (
+        f"Other jobs: {cluster} didn't answer the jobs query ({error}); "
+        f"trying again in {retry_seconds:g} s"
+    )

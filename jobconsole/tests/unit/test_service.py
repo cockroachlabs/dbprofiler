@@ -430,14 +430,84 @@ def test_other_jobs_are_read_at_most_every_15_seconds(repo, cluster):
     assert len(calls) == 2
 
 
-def test_other_jobs_on_an_unreachable_target_name_only_the_driver_class(repo, cluster, caplog):
+def test_other_jobs_on_an_unreachable_target_say_so_without_the_drivers_message(
+    repo, cluster, caplog
+):
     console = _console(repo, target=FakeTarget(fail=True))
     rid = repo.create_run(cluster, name="r1", kind="index_rebuild", policy={"database": "app"})
-    with caplog.at_level(logging.DEBUG), pytest.raises(service.TargetUnavailable) as e:
-        console.other_jobs(VIEWER, rid)
-    assert "OperationalError" in str(e.value)
-    for text in (str(e.value), caplog.text):
+    with caplog.at_level(logging.DEBUG):
+        result = console.other_jobs(VIEWER, rid)
+    assert result["problem"] == "unreachable"
+    assert result["line"].startswith("Other jobs: can't reach ")
+    assert result["line"].endswith("right now; trying again in 15 s")
+    assert result["last_seen"] is None
+    for text in (str(result), caplog.text):
         assert PLANTED not in text and "example-password" not in text
+
+
+def test_other_jobs_are_read_without_choosing_a_database(repo, cluster):
+    # A run over every database has "*" as its database, which no connection may name.
+    target = FakeTarget()
+    console = _console(repo, target=target)
+    console._other_jobs_fn = lambda conn: _reading()
+    rid = repo.create_run(cluster, name="r1", kind="index_rebuild", policy={"database": "*"})
+    assert console.other_jobs(VIEWER, rid)["line"] == "Other jobs: none"
+    assert target.opened[-1][1] is None
+
+
+def test_a_failed_read_keeps_the_last_good_line_with_its_time(repo, cluster):
+    clock = [datetime(2026, 12, 22, 12, 0, tzinfo=UTC)]
+    target = FakeTarget()
+    console = service.Console(
+        repo,
+        target_connect=target,
+        plan_fn=_plan,
+        preflight_fn=lambda conn, scope=None: good_report(),
+        render_fn=lambda p: "",
+        now=lambda: clock[0],
+        other_jobs_fn=lambda conn: _reading(
+            jobs=[other_jobs.Job(5, "ROW LEVEL TTL", "running", None)]
+        ),
+    )
+    rid = repo.create_run(cluster, name="r1", kind="index_rebuild", policy={"database": "app"})
+    assert console.other_jobs(VIEWER, rid)["line"] == "Other jobs: row-level TTL running"
+    target.fail = True
+    clock[0] += timedelta(seconds=16)
+    result = console.other_jobs(VIEWER, rid)
+    assert result["problem"] == "unreachable"
+    assert result["last_seen"] == {
+        "line": "Other jobs: row-level TTL running",
+        "checked_at": "2026-12-22T12:00:00+00:00",
+    }
+
+
+def test_a_missing_privilege_is_named_with_the_fix(repo, cluster):
+    import psycopg
+
+    def read(conn):
+        raise psycopg.errors.InsufficientPrivilege("user x does not have VIEWJOB privilege")
+
+    console = _console(repo)
+    console._other_jobs_fn = read
+    rid = repo.create_run(cluster, name="r1", kind="index_rebuild", policy={"database": "app"})
+    result = console.other_jobs(VIEWER, rid)
+    assert result["problem"] == "privilege"
+    assert "needs the VIEWJOB privilege" in result["line"]
+    assert "user x" not in result["line"]
+
+
+def test_a_backup_says_the_run_waits_for_it_only_while_the_run_runs(repo, cluster):
+    console = _console(repo)
+    console._other_jobs_fn = lambda conn: _reading(
+        jobs=[other_jobs.Job(1, "BACKUP", "running", None)]
+    )
+    rid = repo.create_run(cluster, name="r1", kind="index_rebuild", policy={"database": "app"})
+    assert console.other_jobs(VIEWER, rid)["line"] == "Other jobs: backup running"
+    repo.runs[rid] = dataclasses.replace(repo.runs[rid], state="running")
+    console._other_jobs_cache.clear()
+    assert console.other_jobs(VIEWER, rid)["line"] == (
+        "Other jobs: backup running (new builds wait until it ends)"
+    )
 
 
 # --- thresholds changed while a run goes on -------------------------------------------

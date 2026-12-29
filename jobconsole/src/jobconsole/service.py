@@ -60,7 +60,12 @@ class Conflict(RuntimeError):
 
 class TargetUnavailable(RuntimeError):
     """The target cluster could not be reached or queried. The message is only the
-    driver's class name."""
+    driver's class name. stage is "connect" or "query"; error is that class name."""
+
+    def __init__(self, message: str, *, stage: str = "connect", error: str = "") -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.error = error
 
 
 @dataclasses.dataclass(frozen=True)
@@ -332,6 +337,8 @@ class Console:
         self._now = now
         self._other_jobs_fn = other_jobs_fn
         self._other_jobs_cache: dict[UUID, tuple[datetime, dict[str, Any]]] = {}
+        # The last reading that worked, per run, shown with its time when a read fails.
+        self._other_jobs_good: dict[UUID, dict[str, str]] = {}
         # Verifying against this when the user does not exist keeps a wrong name and a
         # wrong password equally slow.
         self._dummy_hash = auth.hash_password(auth.new_token())
@@ -360,13 +367,17 @@ class Console:
         try:
             conn = self._target_connect(url, database)
         except psycopg.Error as e:
+            kind = type(e).__name__
             raise TargetUnavailable(
-                f"cannot connect to {cluster.name}: {type(e).__name__}"
+                f"cannot connect to {cluster.name}: {kind}", stage="connect", error=kind
             ) from None
         try:
             return fn(conn)
         except psycopg.Error as e:
-            raise TargetUnavailable(f"query on {cluster.name} failed: {type(e).__name__}") from None
+            kind = type(e).__name__
+            raise TargetUnavailable(
+                f"query on {cluster.name} failed: {kind}", stage="query", error=kind
+            ) from None
         finally:
             conn.close()
 
@@ -598,7 +609,11 @@ class Console:
 
     def other_jobs(self, actor: User, run_id: UUID) -> dict[str, Any]:
         """The jobs on the run's cluster that the console did not start, in one line.
-        Read from the target, at most every OTHER_JOBS_SECONDS per run."""
+        Read from the target, at most every OTHER_JOBS_SECONDS per run.
+
+        A failed read is answered, not raised: the line says what went wrong, and the
+        last good reading, if any, comes with it as "last_seen" so the UI can still show
+        it with its time."""
         self._require(actor, "view")
         run = self._found(self.repo.get_run_info, run_id)
         now = self._now()
@@ -606,7 +621,22 @@ class Console:
         if cached and (now - cached[0]).total_seconds() < OTHER_JOBS_SECONDS:
             return cached[1]
         cluster = self.repo.get_cluster(run.cluster_id)
-        reading = self._on_target(cluster, run.policy.get("database"), self._other_jobs_fn)
+        try:
+            # Jobs and schema changes are cluster-wide: read them without choosing a
+            # database. A run's database can also be one no connection may name, such
+            # as "*" for a run over every database.
+            reading = self._on_target(cluster, None, self._other_jobs_fn)
+        except TargetUnavailable as e:
+            last = self._other_jobs_good.get(run_id)
+            failed: dict[str, Any] = {
+                "line": other_jobs.problem_line(cluster.name, e.stage, e.error, OTHER_JOBS_SECONDS),
+                "groups": [],
+                "checked_at": now.isoformat(),
+                "problem": other_jobs.problem_kind(e.stage, e.error),
+                "last_seen": last,
+            }
+            self._other_jobs_cache[run_id] = (now, failed)
+            return failed
         tasks = self.repo.list_run_tasks(run_id)
         own_jobs = {j for t in tasks for j in t.crdb_job_ids}
         own_tables = {
@@ -617,9 +647,14 @@ class Console:
             if key.startswith("table:") and key.split(":", 1)[1].isdigit()
         }
         result = other_jobs.summarize(
-            reading.jobs, reading.schema_changes, own_job_ids=own_jobs, own_table_ids=own_tables
-        ) | {"checked_at": now.isoformat()}
+            reading.jobs,
+            reading.schema_changes,
+            own_job_ids=own_jobs,
+            own_table_ids=own_tables,
+            run_active=run.state == "running",
+        ) | {"checked_at": now.isoformat(), "problem": None, "last_seen": None}
         self._other_jobs_cache[run_id] = (now, result)
+        self._other_jobs_good[run_id] = {"line": result["line"], "checked_at": now.isoformat()}
         return result
 
     def events(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:

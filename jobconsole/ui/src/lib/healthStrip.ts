@@ -1,4 +1,5 @@
-import type { Level, Run, RunEvent } from "../types";
+import type { Level, OtherJobs, Run, RunEvent } from "../types";
+import { clock } from "./format";
 
 export interface Strip {
   level: Level | null;
@@ -49,4 +50,17 @@ export function healthStrip(run: Run, events: RunEvent[]): Strip {
     text: reason ? `${LABEL[shown]}: ${reason}` : LABEL[shown],
     note: operatorNote(run, events),
   };
+}
+
+/** The other-jobs line under the strip. A failed read says what went wrong (the server
+ * words it) and keeps the last good reading with its time; a failed request to the
+ * console itself says only that the line is not available. */
+export function otherJobsLine(data: OtherJobs | null | undefined, error: string | null | undefined): string | null {
+  if (data) {
+    const last = data.problem ? data.last_seen : null;
+    if (!last) return data.line;
+    const what = last.line.replace(/^Other jobs: /, "");
+    return `${data.line}. Last seen at ${clock(last.checked_at)}: ${what}`;
+  }
+  return error ? "Other jobs: not available right now" : null;
 }

@@ -21,6 +21,7 @@ The re-check, resume and stop sequence after a pause belongs to the controller.
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -267,15 +268,30 @@ def _absolute_findings(snap: Snapshot, policy: Thresholds) -> list[Finding]:
     return found
 
 
+def _baseline_wait(policy: Thresholds, seconds_left: float | None) -> str:
+    """What the run is waiting for before it has a baseline, as the operator reads it."""
+    minutes = policy.baseline_window_seconds / 60
+    text = f"Collecting {minutes:g} minutes of metrics for a baseline"
+    if seconds_left is None:
+        return text
+    if math.isinf(seconds_left):
+        return f"{text} (waiting for normal load)"
+    return f"{text} (about {max(1, math.ceil(seconds_left / 60))} min left)"
+
+
 def _baseline_findings(
-    snap: Snapshot, rates: Mapping[str, float], baseline: Baseline | None, policy: Thresholds
+    snap: Snapshot,
+    rates: Mapping[str, float],
+    baseline: Baseline | None,
+    policy: Thresholds,
+    baseline_seconds_left: float | None = None,
 ) -> list[Finding]:
     """Findings that compare against the baseline or the P99 limit."""
     if snap.status == "unavailable":
         return []
     found: list[Finding] = []
     if baseline is None:
-        found.append(Finding("hold", "baseline", "Waiting for a baseline from a quiet window"))
+        found.append(Finding("hold", "baseline", _baseline_wait(policy, baseline_seconds_left)))
         if policy.p99_limit_seconds is None:
             return found
 
@@ -368,11 +384,15 @@ def assess(
     rates: Mapping[str, float],
     baseline: Baseline | None,
     policy: Thresholds,
+    *,
+    baseline_seconds_left: float | None = None,
 ) -> Verdict:
     """Judge one reading. A pause here is a pause-level reading; HealthRules decides
-    whether it is the second in a row."""
+    whether it is the second in a row. baseline_seconds_left, while there is no
+    baseline, is how long the quiet window still needs."""
     return _verdict(
-        _absolute_findings(snap, policy) + _baseline_findings(snap, rates, baseline, policy)
+        _absolute_findings(snap, policy)
+        + _baseline_findings(snap, rates, baseline, policy, baseline_seconds_left)
     )
 
 
@@ -429,6 +449,16 @@ class BaselineWindow:
         self._readings.clear()
         return self.baseline
 
+    def seconds_left(self) -> float:
+        """How long the window still needs: 0 once there is a baseline, infinity while
+        no quiet reading has been taken since the window last restarted."""
+        if self.baseline is not None:
+            return 0.0
+        if not self._readings:
+            return math.inf
+        covered = self._readings[-1][0] - self._readings[0][0]
+        return max(0.0, self.policy.baseline_window_seconds - covered)
+
 
 class HealthRules:
     """assess() with memory: the two-reading rule for pause, and the baseline."""
@@ -470,7 +500,13 @@ class HealthRules:
         )
 
     def evaluate(self, snap: Snapshot, rates: Mapping[str, float]) -> Verdict:
-        verdict = assess(snap, rates, self.baseline, self.policy)
+        verdict = assess(
+            snap,
+            rates,
+            self.baseline,
+            self.policy,
+            baseline_seconds_left=self._window.seconds_left(),
+        )
         if verdict.level != "pause":
             self._bad_readings = 0
             self._last_counted = None

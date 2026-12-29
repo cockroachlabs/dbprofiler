@@ -160,4 +160,8 @@ export interface OtherJobs {
   line: string;
   groups: { kind: string; text: string; count: number; tables: string[] }[];
   checked_at: string;
+  /** Why the last read failed; null when it worked. */
+  problem?: "unreachable" | "privilege" | "query" | null;
+  /** The last reading that worked, when this one failed. */
+  last_seen?: { line: string; checked_at: string } | null;
 }

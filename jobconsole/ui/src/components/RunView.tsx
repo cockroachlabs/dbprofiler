@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import { chartDefs, markersFrom } from "../lib/charts";
+import { otherJobsLine } from "../lib/healthStrip";
 import { layoutRunGraph } from "../lib/runGraph";
 import { restoreWarnings } from "../lib/tableTask";
 import type { Me, RunDesired, Task } from "../types";
@@ -78,7 +79,7 @@ export function RunView({ runId, me }: { runId: string; me: Me }) {
   const tasksById = Object.fromEntries(d.tasks.map((t) => [t.id, t]));
   const active = d.tasks.filter((t) => ["running", "paused", "failed"].includes(t.state));
   const chosen = selected ? tasksById[selected] : null;
-  const otherLine = other.data?.line ?? (other.error ? "Other jobs: could not be read" : null);
+  const otherLine = otherJobsLine(other.data, other.error);
 
   return (
     <main className="run-view">
