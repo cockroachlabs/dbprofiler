@@ -48,8 +48,10 @@ export interface Run {
   cluster_name?: string;
   lanes?: Lanes;
   thresholds?: Thresholds;
-  // Seconds of continuous green a health window lasts at its shortest.
+  // Seconds of continuous green a health window lasts at its shortest: between two of a
+  // table's indexes, and after its last.
   health_window_seconds?: number;
+  final_health_window_seconds?: number;
   /** Windows in which nothing starts (full backups), epoch seconds, not yet ended. */
   blackouts?: { start: number; end: number; label: string }[];
 }

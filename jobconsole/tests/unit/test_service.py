@@ -375,9 +375,12 @@ def test_a_run_reports_the_hold_and_pause_lines(console, run_id):
     assert t["p99_limit_seconds"] is None and t["p99_hold_share"] == 0.80
 
 
-def test_a_run_reports_how_long_a_health_window_lasts(console, run_id):
-    # The UI's estimates count the windows a task holds; the controller's default.
-    assert console.run(VIEWER, run_id)["health_window_seconds"] == 300.0
+def test_a_run_reports_how_long_its_health_windows_last(console, run_id):
+    # The UI's estimates count the windows a task holds; the controller's defaults:
+    # short between a table's indexes, long after its last.
+    run = console.run(VIEWER, run_id)
+    assert run["health_window_seconds"] == 60.0
+    assert run["final_health_window_seconds"] == 300.0
 
 
 def _reading(jobs=(), changes=()):
@@ -567,7 +570,7 @@ def test_a_finished_run_takes_no_threshold_changes(console, repo, run_id):
 def test_a_run_reports_the_window_lanes_and_blackouts_its_controller_runs_with(
     console, repo, run_id
 ):
-    assert console.run(VIEWER, run_id)["health_window_seconds"] == 300.0
+    assert console.run(VIEWER, run_id)["health_window_seconds"] == 60.0
     assert console.run(VIEWER, run_id)["blackouts"] == []
     repo.append_event(
         run_id,
@@ -592,6 +595,8 @@ def test_a_run_reports_the_window_lanes_and_blackouts_its_controller_runs_with(
     )
     run = console.run(VIEWER, run_id)
     assert run["health_window_seconds"] == 15.0
+    # A controller from before the windows were split used one length for both.
+    assert run["final_health_window_seconds"] == 15.0
     assert run["lanes"]["caps"]["small"] == 16
     assert run["lanes"]["current"]["small"] == 16
     assert [w["label"] for w in run["blackouts"]] == ["full backup nightly"]

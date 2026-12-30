@@ -107,7 +107,9 @@ class Rig:
         )
         store.set_run_state(conn, self.run_id, state)
         self.task_ids = planner.write_plan(conn, self.run_id, _plan_for(conn, table))
-        self.policy = policy or lp.LoopPolicy(interval_seconds=0.2, health_window_seconds=0)
+        self.policy = policy or lp.LoopPolicy(
+            interval_seconds=0.2, health_window_seconds=0, final_health_window_seconds=0
+        )
         self.alerts = []
         self.pool = None
         self.controller = self.make()
@@ -217,7 +219,12 @@ def test_a_restarted_controller_finishes_the_run(connect, conn):
     )
     rig.drain()
     # A new process, a new holder: the old lease must lapse before it can act.
-    rig.policy = lp.LoopPolicy(interval_seconds=0.5, health_window_seconds=0, lease_seconds=1)
+    rig.policy = lp.LoopPolicy(
+        interval_seconds=0.5,
+        health_window_seconds=0,
+        final_health_window_seconds=0,
+        lease_seconds=1,
+    )
     conn.execute(
         "UPDATE clusters SET controller_lease_until = now() - INTERVAL '1 second' WHERE id = %s",
         (rig.cluster,),
@@ -232,7 +239,9 @@ def test_a_restarted_controller_finishes_the_run(connect, conn):
 def test_stop_restores_the_hidden_original_and_the_statistics_setting(connect, conn):
     t = _table(connect())
     # A long health window keeps a rebuild at swap with its original hidden.
-    policy = lp.LoopPolicy(interval_seconds=0.2, health_window_seconds=3600)
+    policy = lp.LoopPolicy(
+        interval_seconds=0.2, health_window_seconds=3600, final_health_window_seconds=3600
+    )
     rig = Rig(connect, conn, t, policy=policy)
     rig.tick_until(
         lambda: any(
@@ -284,7 +293,9 @@ def test_a_table_with_statistics_already_off_is_rebuilt_and_left_off(connect, co
 def test_a_stop_leaves_statistics_that_were_already_off_alone(connect, conn):
     t = _table(connect(), options="sql_stats_automatic_collection_enabled = false")
     off = "sql_stats_automatic_collection_enabled=false"
-    policy = lp.LoopPolicy(interval_seconds=0.2, health_window_seconds=3600)
+    policy = lp.LoopPolicy(
+        interval_seconds=0.2, health_window_seconds=3600, final_health_window_seconds=3600
+    )
     rig = Rig(connect, conn, t, policy=policy)
     seen = set()
 
@@ -442,7 +453,12 @@ CHART_KEYS = {
 
 def test_the_loop_saves_health_samples_the_charts_can_read(connect, conn):
     t = _table(connect(), rows=10)
-    policy = lp.LoopPolicy(interval_seconds=0.5, health_window_seconds=0, sample_interval_seconds=0)
+    policy = lp.LoopPolicy(
+        interval_seconds=0.5,
+        health_window_seconds=0,
+        final_health_window_seconds=0,
+        sample_interval_seconds=0,
+    )
     rig = Rig(connect, conn, t, policy=policy)
     store.set_run_desired_state(conn, rig.run_id, "held")  # watch only, start nothing
 

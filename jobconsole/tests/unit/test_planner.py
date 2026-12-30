@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from jobconsole.controller.loop import LoopPolicy
-from jobconsole.processors.base import HEALTH_WINDOW_SECONDS
+from jobconsole.processors.base import FINAL_HEALTH_WINDOW_SECONDS, HEALTH_WINDOW_SECONDS
 from jobconsole.processors.index_rebuild import planner
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
@@ -337,25 +337,34 @@ def test_each_index_records_the_health_windows_it_holds(plan):
 
 
 def test_dry_run_eta_counts_health_windows(plan):
+    # Every window but a table's last is the short one; its last is the long one.
     windows = sum(t.spec["health_windows"] for t in plan.tasks)
+    tables = sum(1 for t in plan.tasks if t.spec["health_windows"])
     building = sum(t.spec["sizing"]["est_seconds"] for t in plan.tasks)
-    text = planner.render_plan(plan, health_window_seconds=600)
+    text = planner.render_plan(plan, health_window_seconds=120, final_health_window_seconds=600)
     first = text.splitlines()[0]
-    total = planner._duration(building + windows * 600)
+    total = planner._duration(building + (windows - tables) * 120 + tables * 600)
     assert f"about {total} if run one at a time" in first
-    assert f"{windows} health windows of 10m" in text
+    between, final = planner._duration(120), planner._duration(600)
+    assert (
+        f"{windows} health windows ({between} between a table's indexes, {final} after its last)"
+        in text
+    )
     orders = next(line for line in text.splitlines() if "shop.public.orders" in line)
     spec = _tables(plan)["shop.public.orders"].spec
-    assert f"~{planner._duration(spec['sizing']['est_seconds'] + 4 * 600)}" in orders
+    assert f"~{planner._duration(spec['sizing']['est_seconds'] + 3 * 120 + 600)}" in orders
     assert "4 health windows" in orders
 
 
-def test_dry_run_eta_uses_the_controller_window_by_default(plan):
+def test_dry_run_eta_uses_the_controller_windows_by_default(plan):
     windows = sum(t.spec["health_windows"] for t in plan.tasks)
+    tables = sum(1 for t in plan.tasks if t.spec["health_windows"])
     building = sum(t.spec["sizing"]["est_seconds"] for t in plan.tasks)
-    total = planner._duration(building + windows * int(HEALTH_WINDOW_SECONDS))
+    waiting = int((windows - tables) * HEALTH_WINDOW_SECONDS + tables * FINAL_HEALTH_WINDOW_SECONDS)
+    total = planner._duration(building + waiting)
     assert f"about {total} if run one at a time" in planner.render_plan(plan)
-    assert LoopPolicy().health_window_seconds == HEALTH_WINDOW_SECONDS
+    assert LoopPolicy().health_window_seconds == HEALTH_WINDOW_SECONDS == 60.0
+    assert LoopPolicy().final_health_window_seconds == FINAL_HEALTH_WINDOW_SECONDS == 300.0
 
 
 def test_dry_run_order_is_priority_order(plan):

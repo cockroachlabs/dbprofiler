@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { api } from "../api";
 import { chartDefs, markersFrom } from "../lib/charts";
 import { otherJobsLine } from "../lib/healthStrip";
-import { layoutRunGraph } from "../lib/runGraph";
+import { healthWindows, layoutRunGraph } from "../lib/runGraph";
 import { restoreWarnings } from "../lib/tableTask";
 import type { Me, RunDesired, Task } from "../types";
 import { usePoll } from "../usePoll";
@@ -56,7 +56,7 @@ export function RunView({ runId, me }: { runId: string; me: Me }) {
             d.run.lanes,
             d.now,
             d.events,
-            d.run.health_window_seconds,
+            healthWindows(d.run),
             (d.run.blackouts ?? []).map((b) => ({ start: b.start * 1000, end: b.end * 1000, label: b.label })),
           ) : null),
     [d],

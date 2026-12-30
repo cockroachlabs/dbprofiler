@@ -15,6 +15,17 @@ describe("describeEvent", () => {
     ).toBe("Could not put back auto stats for rebuild orders_status_idx on app.public.orders; check it by hand");
   });
 
+  it("says how long a health window lasts and whether it is the table's last", () => {
+    const held = (detail: Record<string, unknown>) =>
+      describeEvent(event("held_for_health_window", 0, detail, { task_id: t.id }), tasks);
+    expect(held({ next_step: "swap", seconds: 60, release_slot: false })).toBe(
+      "rebuild orders_status_idx on app.public.orders waits out a 1 min health window before swap",
+    );
+    expect(held({ next_step: "swap", seconds: 300, release_slot: true })).toBe(
+      "rebuild orders_status_idx on app.public.orders waits out a 5 min health window (its last; its lane slot is free) before swap",
+    );
+  });
+
   it("says who did what and why", () => {
     expect(describeEvent(event("desired_state", 0, { state: "paused", reason: "batch" }, { actor: "otto" }), tasks)).toBe(
       "otto asked the run to be paused: batch",

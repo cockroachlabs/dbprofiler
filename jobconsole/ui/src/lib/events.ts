@@ -1,5 +1,5 @@
 import type { RunEvent, Task } from "../types";
-import { words } from "./format";
+import { duration, words } from "./format";
 
 const s = (v: unknown) => (v === undefined || v === null ? "" : String(v));
 
@@ -44,7 +44,9 @@ export function describeEvent(e: RunEvent, tasks: Record<string, Task>): string 
     case "failed":
       return `${subject} failed${why(d.error)}`;
     case "held_for_health_window":
-      return `${subject} waits out a health window before ${s(d.next_step)}`;
+      return typeof d.seconds === "number"
+        ? `${subject} waits out a ${duration(d.seconds)} health window${d.release_slot ? " (its last; its lane slot is free)" : ""} before ${s(d.next_step)}`
+        : `${subject} waits out a health window before ${s(d.next_step)}`;
     case "restored":
       return `Put back what ${subject} changed${(d.notes as string[] | undefined)?.length ? `: ${(d.notes as string[]).join("; ")}` : ""}`;
     case "restore_failed":

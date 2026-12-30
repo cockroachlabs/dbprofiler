@@ -12,9 +12,22 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 # How long a step that asks for a health window waits: this long of continuous green.
-# The controller's default (LoopPolicy.health_window_seconds), and what the plan's ETA
-# counts for each window.
-HEALTH_WINDOW_SECONDS = 300.0
+# Between two indexes of one table the window is short: the table keeps its lane slot
+# through it, so it is what holds the run up, and an index's own load shows within a
+# few readings. After a table's last index the window is long: the table has given its
+# slot back, so it costs the run almost nothing, and it covers the table's statistics
+# refresh, which can change query plans minutes later. The controller's defaults
+# (LoopPolicy), and what the plan's ETA counts.
+HEALTH_WINDOW_SECONDS = 60.0
+FINAL_HEALTH_WINDOW_SECONDS = 300.0
+
+
+def windows_seconds(count: int, between: float, final: float) -> float:
+    """How long a table's health windows last at their shortest: all but the last
+    between its indexes, the last after its final index."""
+    if count <= 0:
+        return 0.0
+    return (count - 1) * between + final
 
 
 @dataclass(frozen=True)

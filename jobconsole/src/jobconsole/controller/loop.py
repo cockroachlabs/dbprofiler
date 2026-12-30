@@ -50,6 +50,7 @@ from jobconsole.health import metrics
 from jobconsole.health.metrics import Snapshot
 from jobconsole.health.rules import Baseline, HealthRules, Thresholds, Verdict, with_overrides
 from jobconsole.processors.base import (
+    FINAL_HEALTH_WINDOW_SECONDS,
     HEALTH_WINDOW_SECONDS,
     Executor,
     RestoreIncomplete,
@@ -83,8 +84,10 @@ class LoopPolicy:
     recheck_io_seconds: float = 300.0
     max_rechecks: int = 3
     max_pauses_per_task: int = 3
-    # A step that asks for one health window waits this long at green.
+    # A step that asks for one health window waits this long at green: between two
+    # indexes of a table, and after its last index (when it gives back its lane slot).
     health_window_seconds: float = HEALTH_WINDOW_SECONDS
+    final_health_window_seconds: float = FINAL_HEALTH_WINDOW_SECONDS
     # Missed control writes in a row before the loop pauses its jobs and exits.
     control_loss_ticks: int = 2
     # Unexpected errors in a row from one step before its task fails.
@@ -221,6 +224,7 @@ class Controller:
 
         self._inflight: dict[UUID, tuple[str, Future[StepResult]]] = {}
         self._holds: dict[UUID, float | None] = {}  # task -> when its green window began
+        self._hold_seconds: dict[UUID, float] = {}  # task -> how long its window lasts
         # Tasks past their heavy work: a step that says release_slot has finished the
         # task's last build, so the task gives back its lane slot (keeping its resource
         # keys and its disk) and runs its remaining light steps without one.
@@ -500,6 +504,7 @@ class Controller:
         self._pause_counts = {}
         last: dict[UUID, str] = {}
         windowed: set[UUID] = set()
+        held_final: dict[UUID, bool] = {}
         for e in events:
             if e.task_id is None:
                 if e.kind == "run_resumed":
@@ -509,8 +514,10 @@ class Controller:
                     self._baseline_logged = True
                 continue
             last[e.task_id] = e.kind
-            if e.kind == "held_for_health_window" and e.detail.get("release_slot"):
-                windowed.add(e.task_id)
+            if e.kind == "held_for_health_window":
+                if e.detail.get("release_slot"):
+                    windowed.add(e.task_id)
+                held_final[e.task_id] = bool(e.detail.get("release_slot"))
             if e.kind == "task_paused" and e.detail.get("by") == "health":
                 self._pause_counts[e.task_id] = self._pause_counts.get(e.task_id, 0) + 1
         for t in tasks:
@@ -520,6 +527,7 @@ class Controller:
                 self._slot_free.add(t.id)
             if last.get(t.id) == "held_for_health_window":
                 self._holds[t.id] = None
+                self._hold_seconds[t.id] = self._window_seconds(final=held_final.get(t.id, False))
         # What this controller runs with, for the UI's estimates and lane limits: they
         # can differ from the product defaults (a test's short health window, other caps).
         self._event(
@@ -527,6 +535,7 @@ class Controller:
             "controller_started",
             {
                 "health_window_seconds": self.policy.health_window_seconds,
+                "final_health_window_seconds": self.policy.final_health_window_seconds,
                 "lanes": {"caps": dict(self.lanes.caps), "current": dict(self.lanes.current)},
             },
         )
@@ -634,22 +643,32 @@ class Controller:
             c.set_task_state(task.id, "succeeded")
             self._event(task, "succeeded", {})
             self._holds.pop(task.id, None)
+            self._hold_seconds.pop(task.id, None)
             self._slot_free.discard(task.id)
             return
         c.set_task_step(task.id, following[0], jobs)
         if result.release_slot:
             self._slot_free.add(task.id)
         if result.hold_for_health_window:
+            seconds = self._window_seconds(final=result.release_slot)
             self._holds[task.id] = None
+            self._hold_seconds[task.id] = seconds
             self._event(
                 task,
                 "held_for_health_window",
                 {
                     "next_step": following[0],
-                    "seconds": self.policy.health_window_seconds,
+                    "seconds": seconds,
                     "release_slot": task.id in self._slot_free,
                 },
             )
+
+    def _window_seconds(self, *, final: bool) -> float:
+        """A health window's length: the long one after a table's last index (the window
+        in which it gives back its lane slot), the short one between its indexes."""
+        if final:
+            return self.policy.final_health_window_seconds
+        return self.policy.health_window_seconds
 
     def _fail(self, task: model.Task, error: str, step: str | None) -> None:
         """Fail a task, and if it had started, put back at once what it changed (a
@@ -659,6 +678,7 @@ class Controller:
         self._event(task, "failed", {"step": step, "error": error})
         self._alert(f"Task {task.name} failed: {error}")
         self._holds.pop(task.id, None)
+        self._hold_seconds.pop(task.id, None)
         self._slot_free.discard(task.id)
         if task.state in model.HOLDING_STATES:
             self._restore([task])
@@ -680,6 +700,7 @@ class Controller:
         self._event(task, "task_cancelled", {"job_ids": list(jobs), "restored": restored})
         self._inflight.pop(task.id, None)
         self._holds.pop(task.id, None)
+        self._hold_seconds.pop(task.id, None)
         self._slot_free.discard(task.id)
 
     def _cancel_run(self, tasks: Sequence[model.Task]) -> None:
@@ -963,9 +984,11 @@ class Controller:
                     continue
                 if started is None:
                     self._holds[t.id] = started = now
-                if now - started < self.policy.health_window_seconds:
+                seconds = self._hold_seconds.get(t.id, self.policy.health_window_seconds)
+                if now - started < seconds:
                     continue
                 del self._holds[t.id]
+                self._hold_seconds.pop(t.id, None)
             ex = self._executor(t)
             if ex is None:
                 self._fail(t, f"no executor for task kind {t.kind!r}", t.current_step)

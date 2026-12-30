@@ -235,7 +235,9 @@ def test_a_user_with_the_documented_privileges_runs_a_full_rebuild(target, conn)
         executors={"index_rebuild": IndexRebuildExecutor(connect, disk_free_floor=0.0)},
         health=lp.RulesHealth(HealthRules(LOOSE, baseline=QUIET)),
         admission_policy=AdmissionPolicy(disk_free_floor=0.0, replication_factor=1),
-        policy=lp.LoopPolicy(interval_seconds=0.2, health_window_seconds=0),
+        policy=lp.LoopPolicy(
+            interval_seconds=0.2, health_window_seconds=0, final_health_window_seconds=0
+        ),
         submit=pool.submit,
         alert=lambda message: None,
     )

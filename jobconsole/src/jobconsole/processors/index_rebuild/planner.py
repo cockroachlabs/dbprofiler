@@ -31,7 +31,11 @@ from psycopg.rows import dict_row
 from jobconsole import sql
 from jobconsole.control import store
 from jobconsole.model import SIZE_CLASSES, NewTask
-from jobconsole.processors.base import HEALTH_WINDOW_SECONDS
+from jobconsole.processors.base import (
+    FINAL_HEALTH_WINDOW_SECONDS,
+    HEALTH_WINDOW_SECONDS,
+    windows_seconds,
+)
 from jobconsole.sizing import (
     RateTable,
     SizeThresholds,
@@ -529,7 +533,12 @@ def _windows(count: int) -> str:
     return f"{count} health window{'' if count == 1 else 's'}"
 
 
-def render_plan(plan: Plan, *, health_window_seconds: float = HEALTH_WINDOW_SECONDS) -> str:
+def render_plan(
+    plan: Plan,
+    *,
+    health_window_seconds: float = HEALTH_WINDOW_SECONDS,
+    final_health_window_seconds: float = FINAL_HEALTH_WINDOW_SECONDS,
+) -> str:
     """The dry-run plan an operator approves: every table task in order, with its size
     class, work and estimated time, and under it the steps it runs: auto stats off,
     each index with its flags, and the restore.
@@ -537,17 +546,23 @@ def render_plan(plan: Plan, *, health_window_seconds: float = HEALTH_WINDOW_SECO
     Estimated times count the health windows the task holds as well as its builds, each
     window at its shortest: a window that sees hold or pause restarts and lasts longer.
     """
-    window = int(health_window_seconds)
+    between, final = int(health_window_seconds), int(final_health_window_seconds)
+
+    def waits(t: NewTask) -> int:
+        return int(windows_seconds(t.spec.get("health_windows", 0), between, final))
+
     indexes = sum(len(t.spec["indexes"]) for t in plan.tasks)
     total_work = sum(t.spec["sizing"]["work_bytes"] for t in plan.tasks)
     building = sum(t.spec["sizing"]["est_seconds"] for t in plan.tasks)
     windows = sum(t.spec.get("health_windows", 0) for t in plan.tasks)
+    waiting = sum(waits(t) for t in plan.tasks)
     lines = [
         f"Index rebuild plan for {plan.database}: {indexes} indexes on "
         f"{len(plan.tasks)} tables, {human_bytes(total_work)} of work, "
-        f"about {_duration(building + windows * window)} if run one at a time.",
-        f"That is {_duration(building)} of building and {_windows(windows)} of "
-        f"{_duration(window)} each, longer whenever health holds or pauses the work.",
+        f"about {_duration(building + waiting)} if run one at a time.",
+        f"That is {_duration(building)} of building and {_windows(windows)} "
+        f"({_duration(between)} between a table's indexes, {_duration(final)} after its "
+        "last), longer whenever health holds or pauses the work.",
         "",
     ]
     order = ordered(plan)
@@ -560,7 +575,7 @@ def render_plan(plan: Plan, *, health_window_seconds: float = HEALTH_WINDOW_SECO
         task_windows = spec.get("health_windows", 0)
         head = (
             f"{human_bytes(sizing['work_bytes'])}  "
-            f"~{_duration(sizing['est_seconds'] + task_windows * window)}"
+            f"~{_duration(sizing['est_seconds'] + waits(task))}"
         )
         if task_windows:
             head += f" with {_windows(task_windows)}"

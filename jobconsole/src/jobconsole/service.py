@@ -309,13 +309,17 @@ def _lanes(events: Sequence[model.Event]) -> dict[str, dict[str, int]]:
     return {"caps": caps, "current": current}
 
 
-def _health_window(events: Sequence[model.Event]) -> float:
-    """The health window the run's controller uses, as it said when it started; the
-    product default when no controller has started yet."""
+def _health_windows(events: Sequence[model.Event]) -> tuple[float, float]:
+    """The health windows the run's controller uses (between a table's indexes, after
+    its last), as it said when it started; the product defaults when no controller has
+    started yet."""
+    default = lp.LoopPolicy()
     for e in reversed(events):
         if e.kind == "controller_started" and e.detail.get("health_window_seconds"):
-            return float(e.detail["health_window_seconds"])
-    return lp.LoopPolicy().health_window_seconds
+            between = float(e.detail["health_window_seconds"])
+            final = e.detail.get("final_health_window_seconds")
+            return between, float(final) if final else between
+    return default.health_window_seconds, default.final_health_window_seconds
 
 
 def _blackouts(events: Sequence[model.Event], now: float) -> list[dict[str, Any]]:
@@ -614,6 +618,7 @@ class Console:
         cluster = self.repo.get_cluster(run.cluster_id)
         overrides = run.policy.get("thresholds") or {}
         events = self.repo.list_events(run_id)
+        between, final = _health_windows(events)
         return jsonable(run) | {
             "task_counts": dict(Counter(t.state for t in tasks)),
             "health_level": cluster.health_level,
@@ -623,7 +628,8 @@ class Console:
             # controller applies live.
             "thresholds": _thresholds(with_overrides(Thresholds(), overrides)),
             "threshold_overrides": overrides,
-            "health_window_seconds": _health_window(events),
+            "health_window_seconds": between,
+            "final_health_window_seconds": final,
             # Epoch seconds: full backups and other windows in which nothing starts.
             "blackouts": _blackouts(events, self._now().timestamp()),
         }

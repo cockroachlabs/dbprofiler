@@ -122,7 +122,9 @@ def test_the_api_drives_a_rebuild_from_sign_in_to_finished(
         uuid.UUID(run),
         health=lp.RulesHealth(HealthRules(LOOSE, baseline=QUIET)),
         admission_base=AdmissionPolicy(disk_free_floor=0.0, replication_factor=1),
-        loop_policy=lp.LoopPolicy(interval_seconds=0.2, health_window_seconds=0),
+        loop_policy=lp.LoopPolicy(
+            interval_seconds=0.2, health_window_seconds=0, final_health_window_seconds=0
+        ),
         executor_disk_floor=0.0,
         submit=pool.submit,
         alert=lambda message: None,

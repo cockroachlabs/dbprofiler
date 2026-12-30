@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clearOfBlackouts, layoutRunGraph } from "./runGraph";
+import { clearOfBlackouts, healthWindows, layoutRunGraph } from "./runGraph";
 import { T0, at, event, run, task } from "./testdata";
 
 const lanes = run().lanes!;
@@ -85,11 +85,29 @@ describe("layoutRunGraph", () => {
     queued.spec.health_windows = 2;
     const running = task({ state: "running", started_at: at(0), est: 100 });
     running.spec.health_windows = 1;
-    const g = layoutRunGraph([queued, running], [], lanes, T0, [], 300);
+    const g = layoutRunGraph([queued, running], [], lanes, T0, [], { between: 300, final: 300 });
     const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
     expect(byId[running.id].end).toBe(T0 + 400_000);
     // Large runs one at a time: the queued task waits for the running one.
     expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 400_000, T0 + 1_100_000]);
+  });
+
+  it("an estimate counts short windows between a table's indexes and a long one after its last", () => {
+    const queued = task({ state: "pending", est: 100 });
+    queued.spec.health_windows = 3;
+    const running = task({ state: "running", started_at: at(0), est: 100 });
+    running.spec.health_windows = 1;
+    const g = layoutRunGraph([queued, running], [], lanes, T0, [], { between: 60, final: 300 });
+    const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
+    expect(byId[running.id].end).toBe(T0 + 400_000); // its one window is its last
+    // 100 s of building, two 60 s windows between, one 300 s after.
+    expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 400_000, T0 + 920_000]);
+  });
+
+  it("reads the run's windows, and one length for both from an older controller", () => {
+    expect(healthWindows({})).toEqual({ between: 60, final: 300 });
+    expect(healthWindows({ health_window_seconds: 60, final_health_window_seconds: 300 })).toEqual({ between: 60, final: 300 });
+    expect(healthWindows({ health_window_seconds: 15 })).toEqual({ between: 15, final: 15 });
   });
 
   it("leaves out an edge between tasks in the same sub-track: left to right already says it", () => {

@@ -756,6 +756,40 @@ def test_a_window_between_two_builds_of_one_table_keeps_the_lane_slot():
     assert w.control.task(b).state == "succeeded"
 
 
+def test_a_window_between_indexes_is_short_and_the_one_after_a_tables_last_is_long():
+    # The short one holds the table's lane slot, so it is what slows the run; the long
+    # one gives the slot back and covers the table's statistics refresh.
+    hybrid = lp.LoopPolicy(health_window_seconds=60, final_health_window_seconds=300)
+    w = World(policy=hybrid)
+    between = _windowed(w, "between", release=False)
+    last = _windowed(w, "last", release=True)
+    w.tick(2)
+    held = {
+        e.task_id: e.detail["seconds"]
+        for e in w.control.events
+        if e.kind == "held_for_health_window"
+    }
+    assert held == {between: 60, last: 300}
+    w.tick(8)  # 80 s of green
+    assert ("between", "swap") in w.executor.calls
+    assert ("last", "swap") not in w.executor.calls
+    w.tick(24)
+    assert ("last", "swap") in w.executor.calls
+
+
+def test_a_restarted_controller_waits_out_the_window_length_the_task_was_held_for():
+    hybrid = lp.LoopPolicy(health_window_seconds=60, final_health_window_seconds=300)
+    w = World(policy=hybrid)
+    a = _windowed(w, "a", release=True)
+    w.tick(2)
+    w.controller = w.make()
+    w.tick(10)  # 100 s: past the short window, not the long one
+    assert ("a", "swap") not in w.executor.calls
+    w.tick(24)
+    assert ("a", "swap") in w.executor.calls
+    assert w.control.task(a).state == "succeeded"
+
+
 def test_the_baseline_is_logged_once_and_a_restarted_controller_starts_from_it():
     # Without it, a restart judges resumed and running builds by no baseline at all
     # until ten quiet minutes come, which builds in flight never allow.
@@ -1513,6 +1547,10 @@ def test_the_controller_says_what_it_runs_with_and_when_blackouts_change():
     w.tick()
     [started] = [e for e in w.control.events if e.kind == "controller_started"]
     assert started.detail["health_window_seconds"] == w.controller.policy.health_window_seconds
+    assert (
+        started.detail["final_health_window_seconds"]
+        == w.controller.policy.final_health_window_seconds
+    )
     assert set(started.detail["lanes"]) == {"caps", "current"}
     full = bk.Schedule(id="f", label="nightly", active=True, next_run=w.clock() + 7200, full=True)
     w.target.backup_reading = bk.Reading(schedules=(full,))

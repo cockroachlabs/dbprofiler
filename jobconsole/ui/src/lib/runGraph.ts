@@ -74,13 +74,31 @@ export function clearOfBlackouts(start: number, length: number, blackouts: Windo
 const DEFAULT_EST_SECONDS = 60;
 const FINISHED = ["succeeded", "failed", "skipped", "cancelled"];
 
-// The controller's default health window, used when the run does not say.
-export const DEFAULT_HEALTH_WINDOW_SECONDS = 300;
+/** How long a health window lasts at its shortest, in seconds: between two of a
+ * table's indexes, and after its last. */
+export interface HealthWindows {
+  between: number;
+  final: number;
+}
 
-// A task's estimated length: its builds plus the health windows it holds between them,
-// each at its shortest.
-const estimate = (windowSeconds: number) => (t: Task) =>
-  ((t.spec.sizing?.est_seconds ?? DEFAULT_EST_SECONDS) + (t.spec.health_windows ?? 0) * windowSeconds) * 1000;
+// The controller's defaults, used when the run does not say.
+export const DEFAULT_HEALTH_WINDOWS: HealthWindows = { between: 60, final: 300 };
+
+/** The windows a run's controller uses. A controller from before the two were split
+ * reports one length, which it used for both. */
+export function healthWindows(run: { health_window_seconds?: number; final_health_window_seconds?: number }): HealthWindows {
+  const between = run.health_window_seconds ?? DEFAULT_HEALTH_WINDOWS.between;
+  const final = run.final_health_window_seconds ?? run.health_window_seconds ?? DEFAULT_HEALTH_WINDOWS.final;
+  return { between, final };
+}
+
+// A task's estimated length: its builds plus the health windows it holds, each at its
+// shortest: all but the last between its indexes, the last after its final index.
+const estimate = (w: HealthWindows) => (t: Task) => {
+  const n = t.spec.health_windows ?? 0;
+  const waits = n > 0 ? (n - 1) * w.between + w.final : 0;
+  return ((t.spec.sizing?.est_seconds ?? DEFAULT_EST_SECONDS) + waits) * 1000;
+};
 
 interface Interval {
   start: number;
@@ -94,10 +112,10 @@ export function layoutRunGraph(
   lanes: Lanes,
   now: number,
   events: RunEvent[] = [],
-  windowSeconds: number = DEFAULT_HEALTH_WINDOW_SECONDS,
+  windows: HealthWindows = DEFAULT_HEALTH_WINDOWS,
   blackouts: Window[] = [],
 ): RunGraph {
-  const estMs = estimate(windowSeconds);
+  const estMs = estimate(windows);
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const deps = new Map<string, string[]>();
   for (const e of edges) {
