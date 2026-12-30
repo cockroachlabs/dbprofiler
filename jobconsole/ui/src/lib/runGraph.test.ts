@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { layoutRunGraph } from "./runGraph";
+import { clearOfBlackouts, layoutRunGraph } from "./runGraph";
 import { T0, at, event, run, task } from "./testdata";
 
 const lanes = run().lanes!;
@@ -136,5 +136,22 @@ describe("layoutRunGraph", () => {
   it("finished tasks that never ran (skipped or cancelled before start) are left out", () => {
     const g = layoutRunGraph([task({ state: "skipped" }), task({ state: "cancelled" })], [], lanes, T0);
     expect(g.bars).toEqual([]);
+  });
+});
+
+describe("blackouts in the projection", () => {
+  const H = 3600_000;
+  it("moves a queued task past a blackout it would start in or run into", () => {
+    const b = [{ start: 10 * H, end: 11 * H, label: "full backup" }];
+    expect(clearOfBlackouts(8 * H, H, b)).toBe(8 * H); // ends 9 h: clear
+    expect(clearOfBlackouts(9.5 * H, H, b)).toBe(11 * H); // would run into it
+    expect(clearOfBlackouts(10.5 * H, H, b)).toBe(11 * H); // would start inside it
+  });
+  it("keeps moving while the next window is also in the way", () => {
+    const b = [
+      { start: 10 * H, end: 11 * H, label: "a" },
+      { start: 11.5 * H, end: 12 * H, label: "b" },
+    ];
+    expect(clearOfBlackouts(9.5 * H, H, b)).toBe(12 * H);
   });
 });

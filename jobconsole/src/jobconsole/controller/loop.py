@@ -246,6 +246,7 @@ class Controller:
         # Backups the console did not start, read each tick; empty if they cannot be.
         self._backups = bk.Reading()
         self._backup_blackouts: list[admission.Blackout] = []
+        self._blackouts_key: tuple[tuple[str, int, int], ...] | None = None
         self._backup_jobs: tuple[int, ...] = ()
         self._backups_failed = False
         # Thresholds the controller started with, and the run's overrides now applied.
@@ -291,6 +292,7 @@ class Controller:
         if run.state != "running":
             return run.state
         self._apply_thresholds(run.policy.get("thresholds") or {})
+        self._apply_backup_lengths(run.policy.get("backup_seconds") or {})
         tasks = c.tasks()
         if self._pause_counts is None:
             self._seed(c.list_events(), tasks)
@@ -411,6 +413,17 @@ class Controller:
 
     # --- backups the console did not start ---------------------------------------------
 
+    def _apply_backup_lengths(self, lengths: Mapping[str, Any]) -> None:
+        """Operator-set full backup lengths, in seconds by schedule label, from the run's
+        policy ("backup_seconds"). Values that are not positive numbers are ignored."""
+        clean = {
+            str(k): float(v)
+            for k, v in lengths.items()
+            if isinstance(v, int | float) and not isinstance(v, bool) and v > 0
+        }
+        if clean != dict(self.backup_policy.overrides):
+            self.backup_policy = replace(self.backup_policy, overrides=clean)
+
     def _read_backups(self) -> None:
         """Read backup schedules and jobs. If they cannot be read, the run goes on without
         them, as it would with no backups, and says so once until a read succeeds."""
@@ -423,7 +436,23 @@ class Controller:
                 self._event(None, "backups_unknown", {"error": _error_kind(e)})
         else:
             self._backups_failed = False
-        self._backup_blackouts = bk.blackouts(self._backups, self.backup_policy)
+        self._backup_blackouts = bk.blackouts(self._backups, self.backup_policy, self._now())
+        self._log_blackouts()
+
+    def _log_blackouts(self) -> None:
+        """One event when the blackout windows change, for the UI's timeline. A due
+        backup's window slides every tick until its job appears, so ends count only to
+        five minutes."""
+        windows = sorted(self._all_blackouts(), key=lambda b: b.start)
+        key = tuple((b.label, round(b.start / 60), round(b.end / 300)) for b in windows)
+        if key == self._blackouts_key:
+            return
+        self._blackouts_key = key
+        self._event(
+            None,
+            "blackouts",
+            {"windows": [{"start": b.start, "end": b.end, "label": b.label} for b in windows]},
+        )
 
     def _all_blackouts(self) -> list[admission.Blackout]:
         return self.blackouts + self._backup_blackouts
@@ -491,6 +520,16 @@ class Controller:
                 self._slot_free.add(t.id)
             if last.get(t.id) == "held_for_health_window":
                 self._holds[t.id] = None
+        # What this controller runs with, for the UI's estimates and lane limits: they
+        # can differ from the product defaults (a test's short health window, other caps).
+        self._event(
+            None,
+            "controller_started",
+            {
+                "health_window_seconds": self.policy.health_window_seconds,
+                "lanes": {"caps": dict(self.lanes.caps), "current": dict(self.lanes.current)},
+            },
+        )
 
     def _in_lane(self, task: model.Task) -> bool:
         """Whether a task takes a slot in its lane: running, and not past its build."""

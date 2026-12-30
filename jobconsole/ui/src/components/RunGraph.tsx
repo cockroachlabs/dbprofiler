@@ -1,4 +1,5 @@
-import { clock, duration } from "../lib/format";
+import { useState } from "react";
+import { axisLabel, clock, duration } from "../lib/format";
 import type { Bar, LaneTrack, RunGraph } from "../lib/runGraph";
 
 const W = 1000;
@@ -8,6 +9,20 @@ const SLOT_H = 16;
 const LANE_GAP = 10;
 const BAND_H = 34;
 const AXIS_H = 20;
+
+// The default view: the recent past and the next hours, not the whole projected run,
+// whose tail can be days out and would squeeze what is happening now into a sliver.
+export const VIEW_BEFORE_MS = 2 * 3600_000;
+export const VIEW_AFTER_MS = 12 * 3600_000;
+
+/** The time range shown: the whole run, or a window around now inside it. */
+export function viewRange(t0: number, t1: number, now: number, whole: boolean): [number, number] {
+  const a = Math.min(t0, now);
+  const b = Math.max(t1, now, a + 60_000);
+  if (whole) return [a, b];
+  const start = Math.max(a, now - VIEW_BEFORE_MS);
+  return [start, Math.max(Math.min(b, now + VIEW_AFTER_MS), start + 60_000)];
+}
 
 // What runs in a lane, then its limit on new admissions: "4 running, limit 2 of 8".
 export function laneLoad(lane: LaneTrack): string {
@@ -26,8 +41,10 @@ export function RunGraphView({
   onSelect: (taskId: string) => void;
   selected?: string | null;
 }) {
-  const t0 = Math.min(graph.t0, now);
-  const t1 = Math.max(graph.t1, now, t0 + 60_000);
+  const [whole, setWhole] = useState(false);
+  const [t0, t1] = viewRange(graph.t0, graph.t1, now, whole);
+  const [, end] = viewRange(graph.t0, graph.t1, now, true);
+  const clipped = !whole && end > t1;
   const x = (t: number) => GUTTER + ((t - t0) / (t1 - t0)) * (W - GUTTER - RIGHT);
 
   // Vertical layout: one track per lane, its slots as sub-tracks.
@@ -68,6 +85,9 @@ export function RunGraphView({
           <marker id="arrow" viewBox="0 0 6 6" refX="6" refY="3" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M0,0L6,3L0,6z" className="arrowhead" />
           </marker>
+          <clipPath id="plot">
+            <rect x={GUTTER} y={0} width={W - GUTTER - RIGHT} height={height} />
+          </clipPath>
           <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <rect width="6" height="6" className="hatch-bg" />
             <line x1="0" y1="0" x2="0" y2="6" className="hatch-line" />
@@ -77,7 +97,7 @@ export function RunGraphView({
           <g key={t} className="grid">
             <line x1={x(t)} x2={x(t)} y1={AXIS_H - 4} y2={height - LANE_GAP} />
             <text x={x(t)} y={12} textAnchor={i === 0 ? "start" : i === ticks.length - 1 ? "end" : "middle"}>
-              {clock(t)}
+              {axisLabel(t, t1 - t0, now)}
             </text>
           </g>
         ))}
@@ -91,6 +111,19 @@ export function RunGraphView({
               {laneLoad(lane)}
             </text>
           </g>
+        ))}
+        <g clipPath="url(#plot)">
+        {graph.blackouts.map((b) => (
+          <rect
+            key={`${b.label}-${b.start}`}
+            className="blackout"
+            x={x(b.start)}
+            y={AXIS_H - 4}
+            width={Math.max(2, x(b.end) - x(b.start))}
+            height={height - LANE_GAP - AXIS_H + 4}
+          >
+            <title>{`${b.label}: nothing starts, ${clock(b.start)} to ${clock(b.end)}`}</title>
+          </rect>
         ))}
         {bandPath && <path className="band" d={bandPath} />}
         {graph.edges.map((e) => {
@@ -161,8 +194,14 @@ export function RunGraphView({
             </g>
           );
         })}
+        </g>
         <line className="now" x1={x(now)} x2={x(now)} y1={AXIS_H - 4} y2={height - LANE_GAP} />
       </svg>
+      {(clipped || whole) && (
+        <button type="button" className="link" onClick={() => setWhole(!whole)}>
+          {whole ? "Show the next 12 hours" : `Show the whole run (projected to ${axisLabel(end, Infinity, now)})`}
+        </button>
+      )}
       <ul className="legend">
         <li>
           <span className="swatch state-running" /> running
@@ -184,6 +223,9 @@ export function RunGraphView({
         </li>
         <li>
           <span className="swatch now-swatch" /> now
+        </li>
+        <li>
+          <span className="swatch blackout-swatch" /> blackout: nothing starts (full backup)
         </li>
       </ul>
     </figure>

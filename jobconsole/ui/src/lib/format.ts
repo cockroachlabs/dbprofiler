@@ -25,4 +25,14 @@ export function duration(seconds: number): string {
 export const clock = (t: number | string) =>
   new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
+/** An axis label: the clock time, with the date when the axis spans more than a day or
+ * the time is not on today's date, so a label never reads as today when it is not. */
+export function axisLabel(t: number, spanMs: number, now: number = Date.now()): string {
+  const sameDay = new Date(t).toDateString() === new Date(now).toDateString();
+  if (spanMs <= 24 * 3600_000 && sameDay) return clock(t);
+  const day = new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
+  const time = new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `${day} ${time}`;
+}
+
 export const words = (kind: string) => kind.replace(/_/g, " ");

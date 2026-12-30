@@ -131,6 +131,9 @@ path.band { fill: none; stroke: var(--series-1); stroke-width: 2; }
 path.edge { fill: none; stroke: var(--text-secondary); stroke-width: 1; opacity: 0.6; }
 .arrowhead { fill: var(--text-secondary); }
 line.now { stroke: var(--text-primary); stroke-dasharray: 4 3; }
+.run-graph rect.blackout { fill: var(--text-secondary); opacity: 0.18; }
+.swatch.blackout-swatch { background: var(--text-secondary); opacity: 0.35; }
+.run-graph button.link { margin-top: 4px; background: none; border: none; padding: 0; color: var(--accent, var(--text-primary)); text-decoration: underline; cursor: pointer; }
 
 .legend { display: flex; flex-wrap: wrap; gap: 14px; list-style: none; padding: 0; margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); }
 .swatch { display: inline-block; width: 12px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }

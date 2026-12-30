@@ -1491,3 +1491,33 @@ def test_a_task_of_a_kind_with_no_executor_fails_instead_of_running():
     w.tick()
     assert w.control.task(tid).state == "failed"
     assert w.control.errors[tid] == "no executor for task kind 'unknown'"
+
+
+def test_an_operator_sets_a_full_backups_length_in_the_runs_policy():
+    w = World()
+    w.control.add(_new("a"))
+    w.health.set("hold", "waiting")
+    full = bk.Schedule(id="f", label="nightly", active=True, next_run=w.clock() + 7200, full=True)
+    w.target.backup_reading = bk.Reading(schedules=(full,))
+    w.control.run_policy = {"backup_seconds": {"nightly": 5400, "bad": "x", "zero": 0}}
+    w.tick()
+    assert dict(w.controller.backup_policy.overrides) == {"nightly": 5400.0}
+    [b] = w.controller._backup_blackouts
+    assert b.end - full.next_run == 5400
+
+
+def test_the_controller_says_what_it_runs_with_and_when_blackouts_change():
+    w = World()
+    w.control.add(_new("a"))
+    w.health.set("hold", "waiting")  # keep the run going without admitting anything
+    w.tick()
+    [started] = [e for e in w.control.events if e.kind == "controller_started"]
+    assert started.detail["health_window_seconds"] == w.controller.policy.health_window_seconds
+    assert set(started.detail["lanes"]) == {"caps", "current"}
+    full = bk.Schedule(id="f", label="nightly", active=True, next_run=w.clock() + 7200, full=True)
+    w.target.backup_reading = bk.Reading(schedules=(full,))
+    w.tick()
+    w.tick()
+    logged = [e for e in w.control.events if e.kind == "blackouts"]
+    assert [len(e.detail["windows"]) for e in logged] == [0, 1]
+    assert logged[-1].detail["windows"][0]["label"] == "full backup nightly"

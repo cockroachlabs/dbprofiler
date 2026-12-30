@@ -562,3 +562,36 @@ def test_a_finished_run_takes_no_threshold_changes(console, repo, run_id):
     repo.runs[run_id] = model.RunInfo(**{**repo.runs[run_id].__dict__, "state": "finished"})
     with pytest.raises(Conflict):
         console.set_run_thresholds(ADMIN, run_id, {"cpu_pause": 0.95})
+
+
+def test_a_run_reports_the_window_lanes_and_blackouts_its_controller_runs_with(
+    console, repo, run_id
+):
+    assert console.run(VIEWER, run_id)["health_window_seconds"] == 300.0
+    assert console.run(VIEWER, run_id)["blackouts"] == []
+    repo.append_event(
+        run_id,
+        None,
+        actor="controller",
+        kind="controller_started",
+        detail={
+            "health_window_seconds": 15.0,
+            "lanes": {
+                "caps": {"huge": 1, "large": 2, "medium": 4, "small": 16},
+                "current": {"huge": 1, "large": 2, "medium": 4, "small": 16},
+            },
+        },
+    )
+    now = datetime.now(UTC).timestamp()
+    windows = [
+        {"start": now - 7200, "end": now - 3600, "label": "full backup old"},
+        {"start": now + 600, "end": now + 2400, "label": "full backup nightly"},
+    ]
+    repo.append_event(
+        run_id, None, actor="controller", kind="blackouts", detail={"windows": windows}
+    )
+    run = console.run(VIEWER, run_id)
+    assert run["health_window_seconds"] == 15.0
+    assert run["lanes"]["caps"]["small"] == 16
+    assert run["lanes"]["current"]["small"] == 16
+    assert [w["label"] for w in run["blackouts"]] == ["full backup nightly"]

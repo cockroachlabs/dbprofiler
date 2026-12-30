@@ -193,11 +193,22 @@ def test_a_node_missing_its_rss_refuses_a_backfill():
 
 def test_a_task_must_end_before_the_next_blackout():
     backup = ad.Blackout(start=NOW + 3600, end=NOW + 7200, label="full backup")
-    assert _check(_sizing(est_seconds=3600), blackouts=[backup]).admitted
-    decision = _check(_sizing(est_seconds=3601), blackouts=[backup])
+    assert _check(_sizing(est_seconds=3600, size_class="medium"), blackouts=[backup]).admitted
+    decision = _check(_sizing(est_seconds=3601, size_class="medium"), blackouts=[backup])
     assert not decision.admitted
     assert decision.reasons == (
         "Blackout: estimated 60 min would run into full backup at 2026-12-22 13:00 UTC",
+    )
+
+
+def test_big_builds_need_a_margin_over_their_estimate_before_a_blackout():
+    backup = ad.Blackout(start=NOW + 3600, end=NOW + 7200, label="full backup")
+    # 48 min x 1.25 = 60 min: just fits.
+    assert _check(_sizing(est_seconds=2880, size_class="huge"), blackouts=[backup]).admitted
+    decision = _check(_sizing(est_seconds=3000, size_class="large"), blackouts=[backup])
+    assert decision.reasons == (
+        "Blackout: estimated 50 min (62 min with margin) would run into full backup at "
+        "2026-12-22 13:00 UTC",
     )
 
 

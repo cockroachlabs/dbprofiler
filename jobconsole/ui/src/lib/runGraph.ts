@@ -43,8 +43,32 @@ export interface RunGraph {
   edges: { from: string; to: string }[];
   anchors: Record<string, Anchor>;
   smallBand: { total: number; running: number; steps: { t: number; count: number }[] };
+  // Windows in which nothing starts, in milliseconds, as the controller reported them.
+  blackouts: Window[];
   t0: number;
   t1: number;
+}
+
+export interface Window {
+  start: number;
+  end: number;
+  label: string;
+}
+
+// The earliest start at or after `start` for a task of `length` that neither starts
+// inside a blackout nor runs into one, as admission requires.
+export function clearOfBlackouts(start: number, length: number, blackouts: Window[]): number {
+  let t = start;
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (const b of blackouts) {
+      if (t < b.end && t + length > b.start) {
+        t = b.end;
+        moved = true;
+      }
+    }
+  }
+  return t;
 }
 
 const DEFAULT_EST_SECONDS = 60;
@@ -71,6 +95,7 @@ export function layoutRunGraph(
   now: number,
   events: RunEvent[] = [],
   windowSeconds: number = DEFAULT_HEALTH_WINDOW_SECONDS,
+  blackouts: Window[] = [],
 ): RunGraph {
   const estMs = estimate(windowSeconds);
   const byId = new Map(tasks.map((t) => [t.id, t]));
@@ -109,7 +134,7 @@ export function layoutRunGraph(
     let slot = 0;
     for (let i = 1; i < slots.length; i += 1) if (slots[i] < slots[slot]) slot = i;
     const depEnd = Math.max(now, ...(deps.get(next.id) ?? []).map((d) => iv.get(d)?.end ?? now));
-    const start = Math.max(slots[slot], depEnd);
+    const start = clearOfBlackouts(Math.max(slots[slot], depEnd), estMs(next), blackouts);
     const end = start + estMs(next);
     slots[slot] = end;
     iv.set(next.id, { start, end, estimated: true });
@@ -183,6 +208,7 @@ export function layoutRunGraph(
       running: tasks.filter((t) => t.size_class === "small" && (t.state === "running" || t.state === "paused")).length,
       steps,
     },
+    blackouts,
     t0,
     t1,
   };

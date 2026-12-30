@@ -11,8 +11,8 @@ own one-line reason, so the UI can say exactly what a task waits for:
   stays under the memory hold line. Measured on v25.4, RSS rose 1.5-4 GB per busy
   node while builds ran, about the same with a 64 MiB or a 512 MiB backfill buffer, so
   the buffer setting is no guide: what nodes report is.
-- Blackout: the estimated time ends before the next blackout starts, and no blackout
-  is on now.
+- Blackout: the estimated time, with a margin for the big size classes, ends before the
+  next blackout starts, and no blackout is on now.
 - Resource: no task the console runs holds one of its resource keys, and no schema
   change the console did not start is running on its table.
 
@@ -41,6 +41,12 @@ class AdmissionPolicy:
     memory_hold: float = 0.80
     # What one build is expected to add to a busy node's RSS before RSS shows it.
     backfill_memory_bytes: int = 1 * GiB
+    # How much longer than its estimate a build is allowed to run before a blackout,
+    # by size class. Big builds' estimates are the least certain, and a big build that
+    # overruns into a full backup is paused for the whole backup.
+    blackout_margin: Mapping[str, float] = field(
+        default_factory=lambda: {"huge": 1.25, "large": 1.25}
+    )
 
 
 @dataclass(frozen=True)
@@ -144,17 +150,21 @@ def _memory(
     )
 
 
-def _blackout(sizing: Sizing, now: float, blackouts: Iterable[Blackout]) -> str | None:
-    ends = now + sizing.est_seconds
+def _blackout(
+    sizing: Sizing, now: float, blackouts: Iterable[Blackout], policy: AdmissionPolicy
+) -> str | None:
+    margin = policy.blackout_margin.get(sizing.size_class, 1.0)
+    needed = sizing.est_seconds * margin
+    ends = now + needed
     upcoming = sorted((b for b in blackouts if b.end > now), key=lambda b: b.start)
     for b in upcoming:
         if b.start <= now:
             return f"Blackout: {b.label} until {_utc(b.end)}"
         if ends > b.start:
-            return (
-                f"Blackout: estimated {sizing.est_seconds / 60:.0f} min would run into "
-                f"{b.label} at {_utc(b.start)}"
-            )
+            est = f"estimated {sizing.est_seconds / 60:.0f} min"
+            if margin != 1.0:
+                est += f" ({needed / 60:.0f} min with margin)"
+            return f"Blackout: {est} would run into {b.label} at {_utc(b.start)}"
         break
     return None
 
@@ -189,7 +199,7 @@ def check(
         for r in (
             _disk(sizing, stores, load, policy),
             _memory(sizing, nodes, stale_nodes, load, policy),
-            _blackout(sizing, now, blackouts),
+            _blackout(sizing, now, blackouts, policy),
         )
         if r is not None
     ]

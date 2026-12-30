@@ -11,7 +11,7 @@ import { MetricChart } from "./MetricChart";
 import { RunProgress } from "./RunProgress";
 import { PlanReview } from "./PlanReview";
 import { RestoreWarnings } from "./RestoreWarnings";
-import { RunGraphView } from "./RunGraph";
+import { RunGraphView, viewRange } from "./RunGraph";
 import { TaskTable } from "./TaskPanel";
 
 afterEach(cleanup);
@@ -211,5 +211,18 @@ describe("EventLog", () => {
     expect(rows[0].textContent).toContain("otto asked the run to be paused: batch");
     expect(rows[0].textContent).toContain("CPU 55%");
     expect(rows[1].textContent).toContain("ada approved the dry-run plan");
+  });
+});
+
+describe("viewRange", () => {
+  const H = 3600_000;
+  it("opens on the recent past and the next 12 hours, not a run days long", () => {
+    const now = 100 * H;
+    expect(viewRange(now - 5 * H, now + 80 * H, now, false)).toEqual([now - 2 * H, now + 12 * H]);
+    expect(viewRange(now - 5 * H, now + 80 * H, now, true)).toEqual([now - 5 * H, now + 80 * H]);
+  });
+  it("stays inside a short run", () => {
+    const now = 100 * H;
+    expect(viewRange(now - H, now + H, now, false)).toEqual([now - H, now + H]);
   });
 });

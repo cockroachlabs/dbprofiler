@@ -50,6 +50,8 @@ export interface Run {
   thresholds?: Thresholds;
   // Seconds of continuous green a health window lasts at its shortest.
   health_window_seconds?: number;
+  /** Windows in which nothing starts (full backups), epoch seconds, not yet ended. */
+  blackouts?: { start: number; end: number; label: string }[];
 }
 
 export type TaskState =

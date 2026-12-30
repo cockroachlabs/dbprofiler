@@ -293,13 +293,41 @@ def _lanes(events: Sequence[model.Event]) -> dict[str, dict[str, int]]:
     controller keeps lanes in memory; its events say when they change, so replaying
     them from the starting values gives the UI the same numbers."""
     lanes = Lanes()
-    current = dict(lanes.current)
+    caps, current = dict(lanes.caps), dict(lanes.current)
     for e in events:
-        if e.kind == "lane_grown" and e.detail.get("lane") in current:
+        if e.kind == "controller_started" and isinstance(e.detail.get("lanes"), dict):
+            # A (re)started controller begins from its own caps and current limits.
+            started = e.detail["lanes"]
+            caps.update({k: int(v) for k, v in started.get("caps", {}).items() if k in caps})
+            current.update(
+                {k: int(v) for k, v in started.get("current", {}).items() if k in current}
+            )
+        elif e.kind == "lane_grown" and e.detail.get("lane") in current:
             current[e.detail["lane"]] = int(e.detail["current"])
         elif e.kind == "pause" and isinstance(e.detail.get("lanes"), dict):
             current.update({k: int(v) for k, v in e.detail["lanes"].items() if k in current})
-    return {"caps": dict(lanes.caps), "current": current}
+    return {"caps": caps, "current": current}
+
+
+def _health_window(events: Sequence[model.Event]) -> float:
+    """The health window the run's controller uses, as it said when it started; the
+    product default when no controller has started yet."""
+    for e in reversed(events):
+        if e.kind == "controller_started" and e.detail.get("health_window_seconds"):
+            return float(e.detail["health_window_seconds"])
+    return lp.LoopPolicy().health_window_seconds
+
+
+def _blackouts(events: Sequence[model.Event], now: float) -> list[dict[str, Any]]:
+    """The blackout windows the controller last reported that have not ended yet."""
+    for e in reversed(events):
+        if e.kind == "blackouts":
+            return [
+                w
+                for w in e.detail.get("windows", [])
+                if isinstance(w, dict) and float(w.get("end", 0)) > now
+            ]
+    return []
 
 
 def _thresholds(t: Thresholds) -> dict[str, Any]:
@@ -585,16 +613,19 @@ class Console:
         tasks = self.repo.list_run_tasks(run_id)
         cluster = self.repo.get_cluster(run.cluster_id)
         overrides = run.policy.get("thresholds") or {}
+        events = self.repo.list_events(run_id)
         return jsonable(run) | {
             "task_counts": dict(Counter(t.state for t in tasks)),
             "health_level": cluster.health_level,
             "cluster_name": cluster.name,
-            "lanes": _lanes(self.repo.list_events(run_id)),
+            "lanes": _lanes(events),
             # The defaults (service.build_controller) with the run's overrides, which its
             # controller applies live.
             "thresholds": _thresholds(with_overrides(Thresholds(), overrides)),
             "threshold_overrides": overrides,
-            "health_window_seconds": lp.LoopPolicy().health_window_seconds,
+            "health_window_seconds": _health_window(events),
+            # Epoch seconds: full backups and other windows in which nothing starts.
+            "blackouts": _blackouts(events, self._now().timestamp()),
         }
 
     def tasks(self, actor: User, run_id: UUID) -> list[dict[str, Any]]:
