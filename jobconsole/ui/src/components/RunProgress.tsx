@@ -1,7 +1,29 @@
+import { duration, when } from "../lib/format";
 import { runProgress } from "../lib/progress";
-import type { Task } from "../types";
+import type { Pace } from "../lib/runGraph";
+import type { SizeClass, Task } from "../types";
+import { SIZE_CLASSES } from "../types";
 
-export function RunProgress({ tasks }: { tasks: Task[] }) {
+export interface Estimate {
+  finish: number | null;
+  pace: Pace;
+  now: number;
+}
+
+/** The lanes with work left, and how their finished tables compared with the plan. */
+export function paceLine(tasks: Task[], pace: Pace): string {
+  const left = (cls: SizeClass) => tasks.some((t) => t.size_class === cls && !["succeeded", "failed", "skipped", "cancelled"].includes(t.state));
+  const parts = SIZE_CLASSES.filter(left).map((cls) =>
+    pace.samples[cls]
+      ? `${cls} ${pace.ratio[cls].toFixed(1)}×, ${pace.width[cls]} at a time`
+      : `${cls} ${pace.ratio[cls].toFixed(1)}× (none finished yet), ${pace.width[cls]} at a time`,
+  );
+  return parts.length
+    ? `From this run's pace so far, against the plan's estimates: ${parts.join("; ")}. Health holds, pauses and backups move it.`
+    : "";
+}
+
+export function RunProgress({ tasks, estimate }: { tasks: Task[]; estimate?: Estimate | null }) {
   const p = runProgress(tasks);
   if (!p.total) return null;
   const parts = [
@@ -25,6 +47,14 @@ export function RunProgress({ tasks }: { tasks: Task[] }) {
       <div className="progress-detail">
         {parts.join(" · ")}
       </div>
+      {estimate?.finish != null && (
+        <div className="progress-eta">
+          <strong>
+            Estimated finish {when(estimate.finish, estimate.now)}, in about {duration(Math.max(0, estimate.finish - estimate.now) / 1000)}
+          </strong>
+          <div className="muted">{paceLine(tasks, estimate.pace)}</div>
+        </div>
+      )}
     </section>
   );
 }

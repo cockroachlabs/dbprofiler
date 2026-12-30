@@ -178,3 +178,10 @@ path.series { fill: none; stroke-width: 2; stroke-linejoin: round; }
 .gate-state.open { color: var(--good); }
 .gate-state.closed { color: var(--text-secondary); }
 .task-table td.actions { white-space: nowrap; }
+
+.progress-eta {
+  margin-top: 0.5rem;
+}
+.progress-eta .muted {
+  font-size: 0.85em;
+}

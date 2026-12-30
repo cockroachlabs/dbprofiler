@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clearOfBlackouts, healthWindows, layoutRunGraph } from "./runGraph";
+import { clearOfBlackouts, healthWindows, layoutRunGraph, measurePace } from "./runGraph";
 import { T0, at, event, run, task } from "./testdata";
 
 const lanes = run().lanes!;
@@ -12,8 +12,11 @@ describe("layoutRunGraph", () => {
     const g = layoutRunGraph([done, running], [], lanes, NOW);
     const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
     expect([byId[done.id].start, byId[done.id].end]).toEqual([T0, T0 + 300_000]);
-    // A running task past its estimate is drawn to now.
-    expect([byId[running.id].start, byId[running.id].end]).toEqual([T0 + 500_000, NOW]);
+    // The finished task took 3x its estimate, so the running one is paced the same: 600 s,
+    // 500 s of which have passed.
+    expect([byId[running.id].start, byId[running.id].end]).toEqual([T0 + 500_000, NOW + 100_000]);
+    expect(g.pace.ratio.large).toBe(3);
+    expect(g.finish).toBe(NOW + 100_000);
     expect(byId[running.id].estimated).toBe(false);
   });
 
@@ -80,7 +83,7 @@ describe("layoutRunGraph", () => {
     expect(g.lanes.find((l) => l.sizeClass === "huge")).toMatchObject({ running: 0, paused: 0 });
   });
 
-  it("an estimate counts the task's health windows as well as its builds", () => {
+  it("the next task of a lane starts when the one before gives its slot back, before its last window", () => {
     const queued = task({ state: "pending", est: 100 });
     queued.spec.health_windows = 2;
     const running = task({ state: "running", started_at: at(0), est: 100 });
@@ -88,8 +91,9 @@ describe("layoutRunGraph", () => {
     const g = layoutRunGraph([queued, running], [], lanes, T0, [], { between: 300, final: 300 });
     const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
     expect(byId[running.id].end).toBe(T0 + 400_000);
-    // Large runs one at a time: the queued task waits for the running one.
-    expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 400_000, T0 + 1_100_000]);
+    // Large runs one at a time, but the running task frees its slot at 100 s, when its
+    // last window begins. The queued one: 100 s building, one window between, one after.
+    expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 100_000, T0 + 800_000]);
   });
 
   it("an estimate counts short windows between a table's indexes and a long one after its last", () => {
@@ -101,13 +105,65 @@ describe("layoutRunGraph", () => {
     const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
     expect(byId[running.id].end).toBe(T0 + 400_000); // its one window is its last
     // 100 s of building, two 60 s windows between, one 300 s after.
-    expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 400_000, T0 + 920_000]);
+    expect([byId[queued.id].start, byId[queued.id].end]).toEqual([T0 + 100_000, T0 + 620_000]);
   });
 
   it("reads the run's windows, and one length for both from an older controller", () => {
     expect(healthWindows({})).toEqual({ between: 60, final: 300 });
     expect(healthWindows({ health_window_seconds: 60, final_health_window_seconds: 300 })).toEqual({ between: 60, final: 300 });
     expect(healthWindows({ health_window_seconds: 15 })).toEqual({ between: 15, final: 15 });
+  });
+
+  it("a task waiting out its last window holds no slot: the next huge task starts now", () => {
+    const H = { between: 60, final: 300 };
+    const last = task({ size_class: "huge", state: "running", started_at: at(0), current_step: "1:swap", est: 1000 });
+    last.spec.health_windows = 1;
+    const next = task({ size_class: "huge", state: "ready", est: 500 });
+    const events = [event("held_for_health_window", 900, { release_slot: true, seconds: 300 }, { task_id: last.id })];
+    const g = layoutRunGraph([last, next], [], lanes, T0 + 950_000, events, H);
+    const byId = Object.fromEntries(g.bars.map((b) => [b.task.id, b]));
+    expect(byId[last.id].end).toBe(T0 + 1_200_000); // its window: 900 s + 300 s
+    expect(byId[next.id].start).toBe(T0 + 950_000);
+    expect(g.finish).toBe(T0 + 950_000 + 500_000);
+  });
+
+  it("paces each lane by its own finished tables, preferring those since the controller started", () => {
+    const old = [0, 1, 2, 3, 4].map((i) => task({ state: "succeeded", started_at: at(i * 1000), finished_at: at(i * 1000 + 400), est: 100 }));
+    const recent = [5, 6, 7, 8, 9].map((i) => task({ state: "succeeded", started_at: at(i * 1000), finished_at: at(i * 1000 + 200), est: 100 }));
+    const restart = event("controller_started", 4999, {});
+    const both = measurePace([...old, ...recent], [restart]);
+    expect(both.ratio.large).toBe(2); // the five since the restart
+    expect(both.samples.large).toBe(5);
+    const few = measurePace([...old, recent[0]], [restart]);
+    expect(few.ratio.large).toBeCloseTo(2200 / 600); // too few since: all of them
+    // A lane with none finished borrows the others' pace.
+    expect(both.ratio.huge).toBe(2);
+    expect(both.samples.huge).toBe(0);
+    expect(measurePace([], []).ratio.small).toBe(1);
+  });
+
+  it("runs each lane at the concurrency it has held lately, not its limit", () => {
+    const wide = { caps: { huge: 1, large: 4, medium: 4, small: 16 }, current: { huge: 1, large: 4, medium: 4, small: 16 } };
+    const now = T0 + 3600_000;
+    // Over the last hour two large tasks held slots, never four.
+    const a = task({ state: "succeeded", started_at: at(0), finished_at: at(3600), est: 3600 });
+    const b = task({ state: "running", started_at: at(0), est: 7200 });
+    const queued = [0, 1, 2].map(() => task({ state: "pending", est: 600 }));
+    const g = layoutRunGraph([a, b, ...queued], [], wide, now);
+    expect(g.pace.width.large).toBe(2);
+    const starts = queued.map((t) => g.anchors[t.id].start).sort((x, y) => x - y);
+    expect(starts).toEqual([now, now + 600_000, now + 1_200_000]); // one slot free beside b
+  });
+
+  it("leaves the time the run stood stopped out of the pace", () => {
+    const t = task({ state: "succeeded", started_at: at(0), finished_at: at(1000), est: 100 });
+    const events = [event("stopped", 200, {}), event("run_resumed", 900, {})];
+    expect(measurePace([t], events).ratio.large).toBe(3); // 1000 s less 700 s stopped
+  });
+
+  it("has no finish once every task has finished", () => {
+    const g = layoutRunGraph([task({ state: "succeeded", started_at: at(0), finished_at: at(10) })], [], lanes, NOW);
+    expect(g.finish).toBeNull();
   });
 
   it("leaves out an edge between tasks in the same sub-track: left to right already says it", () => {
@@ -147,7 +203,7 @@ describe("layoutRunGraph", () => {
     const g = layoutRunGraph([t], [], lanes, T0 + 350_000, events);
     expect(g.bars[0].segments.map((s) => [s.name, s.state, s.start, s.end])).toEqual([
       ["a", "done", T0, T0 + 300_000],
-      ["b", "running", T0 + 300_000, T0 + 400_000],
+      ["b", "running", T0 + 300_000, T0 + 500_000], // its 200 s estimate, from when it began
     ]);
   });
 

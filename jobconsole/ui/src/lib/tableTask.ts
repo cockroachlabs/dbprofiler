@@ -27,7 +27,7 @@ export const indexNames = (t: Task): string[] => (t.spec.indexes ?? []).map((e) 
 
 /** Which index the task's current step is on: 0-based, or the index count once every
  * index is done (the restore step). */
-function position(t: Task): number {
+export function position(t: Task): number {
   const step = t.current_step;
   const count = indexNames(t).length;
   if (!step || step === "stats_off") return 0;

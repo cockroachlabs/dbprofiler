@@ -35,4 +35,11 @@ export function axisLabel(t: number, spanMs: number, now: number = Date.now()): 
   return `${day} ${time}`;
 }
 
+/** A moment ahead: the clock time today, with the date on any other day. */
+export function when(t: number, now: number = Date.now()): string {
+  const time = new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (new Date(t).toDateString() === new Date(now).toDateString()) return time;
+  return `${new Date(t).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} ${time}`;
+}
+
 export const words = (kind: string) => kind.replace(/_/g, " ");

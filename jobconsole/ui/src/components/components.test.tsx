@@ -140,6 +140,35 @@ describe("RunProgress", () => {
   });
 });
 
+describe("RunProgress estimate", () => {
+  it("gives the estimated finish and the pace it rests on, for the lanes with work left", () => {
+    const now = Date.parse("2026-12-30T05:00:00Z");
+    const tasks = [
+      task({ size_class: "small", state: "pending" }),
+      task({ size_class: "huge", state: "running", started_at: new Date(now).toISOString() }),
+      task({ size_class: "large", state: "succeeded" }),
+    ];
+    const pace = {
+      ratio: { huge: 0.8, large: 1.4, medium: 1, small: 2.1 },
+      samples: { huge: 0, large: 9, medium: 36, small: 300 },
+      width: { huge: 1, large: 2, medium: 4, small: 11 },
+    };
+    render(<RunProgress tasks={tasks} estimate={{ finish: now + 29 * 3600_000 + 10 * 60_000, pace, now }} />);
+    const box = screen.getByLabelText("Progress");
+    expect(box.textContent).toContain("Estimated finish");
+    expect(box.textContent).toContain("in about 29 h 10 min");
+    expect(box.textContent).toContain("huge 0.8× (none finished yet), 1 at a time; small 2.1×, 11 at a time");
+    expect(box.textContent).not.toContain("large 1.4×"); // no large work left
+  });
+
+  it("shows no estimate once the run has nothing left", () => {
+    const one = { huge: 1, large: 1, medium: 1, small: 1 };
+    const pace = { ratio: one, samples: { huge: 0, large: 0, medium: 0, small: 0 }, width: one };
+    render(<RunProgress tasks={[task({ state: "succeeded" })]} estimate={{ finish: null, pace, now: 0 }} />);
+    expect(screen.getByLabelText("Progress").textContent).not.toContain("Estimated finish");
+  });
+});
+
 describe("RestoreWarnings", () => {
   it("names a table left with auto stats off and gives the statement to fix it", () => {
     const t = task({ indexes: ["a"], turnOff: true, state: "failed" });

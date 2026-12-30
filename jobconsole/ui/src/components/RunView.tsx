@@ -107,7 +107,7 @@ export function RunView({ runId, me }: { runId: string; me: Me }) {
       {main.error && <p className="message">Refresh failed: {main.error}. Showing the last reading.</p>}
       {d.plan && <PlanReview plan={d.plan} role={me.role} onApprove={() => onRun("approve", "")} />}
       <Controls run={d.run} role={me.role} onAct={onRun} />
-      <RunProgress tasks={d.tasks} />
+      <RunProgress tasks={d.tasks} estimate={graph && { finish: graph.finish, pace: graph.pace, now: d.now }} />
       {graph && (
         <section aria-label="Run graph section">
           <h2>Run graph</h2>
